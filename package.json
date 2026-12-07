@@ -1,0 +1,44 @@
+{
+  "name": "antigravity-usage-mcp",
+  "version": "2.0.0",
+  "description": "Cross-platform transparent Antigravity usage reporter & MCP server (metadata only, zero private content)",
+  "type": "module",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/853126386/antigravity-usage-mcp.git"
+  },
+  "homepage": "https://github.com/853126386/antigravity-usage-mcp#readme",
+  "bugs": {
+    "url": "https://github.com/853126386/antigravity-usage-mcp/issues"
+  },
+  "keywords": [
+    "antigravity",
+    "mcp",
+    "model-context-protocol",
+    "usage-monitor",
+    "quota",
+    "gemini",
+    "claude"
+  ],
+  "engines": {
+    "node": ">=18.0.0"
+  },
+  "bin": {
+    "antigravity-usage-mcp": "./bin/antigravity-usage-mcp.js"
+  },
+  "files": [
+    "LICENSE",
+    "README.md",
+    "bin/",
+    "src/"
+  ],
+  "scripts": {
+    "start": "node ./bin/antigravity-usage-mcp.js",
+    "dry-run": "node ./bin/antigravity-usage-mcp.js --dry-run",
+    "test": "node --test test/*.test.js"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.12.0"
+  }
+}
