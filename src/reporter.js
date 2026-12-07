@@ -1,5 +1,6 @@
 /**
- * HTTP usage reporter, heartbeat client, self-usage query, and background poller.
+ * HTTP usage reporter, heartbeat client, dual-surface account filter coordinator,
+ * official quota auto-sync, self-usage query, and background poller.
  */
 
 import fs from "node:fs";
@@ -7,14 +8,26 @@ import os from "node:os";
 import path from "node:path";
 import {
   expandHome,
+  loadStateFile,
   resolveLogDirs,
   saveStateFile,
   scanIncremental,
   utcNowIso,
 } from "./scanner.js";
+import {
+  AccountTracker,
+  hashEmail,
+  normalizeEmailHash,
+} from "./account-tracker.js";
+import {
+  DEFAULT_QUOTA_SYNC_INTERVAL,
+  QuotaSyncService,
+  parseBoolEnv,
+} from "./quota-sync.js";
 
-export const CLIENT_VERSION = "2.0.0";
+export const CLIENT_VERSION = "2.1.0";
 export const CLIENT_TYPE = "mcp-node";
+export const DEFAULT_ACCOUNT_POLL_INTERVAL = 15;
 
 export function loadReporterConfig(overrides = {}, env = process.env) {
   const serverUrl = String(overrides.serverUrl ?? env.USAGE_SERVER_URL ?? "http://127.0.0.1:8787")
@@ -24,6 +37,9 @@ export function loadReporterConfig(overrides = {}, env = process.env) {
   const logDirs = resolveLogDirs(env, overrides.logDirs);
   const pollIntervalRaw = overrides.pollInterval ?? env.USAGE_POLL_INTERVAL ?? "300";
   const pollInterval = Math.max(5, parseInt(String(pollIntervalRaw), 10) || 300);
+  const accountPollRaw =
+    overrides.accountPollInterval ?? env.USAGE_ACCOUNT_POLL_INTERVAL ?? String(DEFAULT_ACCOUNT_POLL_INTERVAL);
+  const accountPollInterval = Math.max(5, parseInt(String(accountPollRaw), 10) || DEFAULT_ACCOUNT_POLL_INTERVAL);
   const stateFile = path.resolve(
     expandHome(
       overrides.stateFile ??
@@ -36,15 +52,42 @@ export function loadReporterConfig(overrides = {}, env = process.env) {
   const timeoutMs = Math.max(2000, Number(overrides.timeoutMs ?? 15000));
   const clientType = String(overrides.clientType ?? CLIENT_TYPE);
 
+  // Never keep plaintext email on config; immediately normalize & SHA-256 hash if provided locally.
+  const localBoundEmailHash =
+    normalizeEmailHash(overrides.boundEmailHash ?? env.USAGE_BOUND_EMAIL_HASH) ||
+    hashEmail(overrides.boundEmail ?? env.USAGE_BOUND_EMAIL) ||
+    null;
+
+  const appStoragePath =
+    overrides.appStoragePath ?? (env.ANTIGRAVITY_APP_STORAGE_PATH ? env.ANTIGRAVITY_APP_STORAGE_PATH.trim() : null);
+  const cliLogPath =
+    overrides.cliLogPath ?? (env.ANTIGRAVITY_CLI_LOG_PATH ? env.ANTIGRAVITY_CLI_LOG_PATH.trim() : null);
+
+  const syncOfficialQuota =
+    overrides.syncOfficialQuota !== undefined
+      ? Boolean(overrides.syncOfficialQuota)
+      : parseBoolEnv(env.USAGE_SYNC_OFFICIAL_QUOTA, true);
+  const quotaSyncRaw =
+    overrides.quotaSyncInterval ?? env.USAGE_QUOTA_SYNC_INTERVAL ?? String(DEFAULT_QUOTA_SYNC_INTERVAL);
+  const quotaSyncInterval = Math.max(10, parseInt(String(quotaSyncRaw), 10) || DEFAULT_QUOTA_SYNC_INTERVAL);
+  const agyBinPath = overrides.agyBinPath ?? (env.AGY_BIN_PATH ? env.AGY_BIN_PATH.trim() : null);
+
   return {
     serverUrl,
     apiToken,
     logDirs,
     pollInterval,
+    accountPollInterval,
     stateFile,
     deviceName,
     timeoutMs,
     clientType,
+    localBoundEmailHash,
+    appStoragePath,
+    cliLogPath,
+    syncOfficialQuota,
+    quotaSyncInterval,
+    agyBinPath,
   };
 }
 
@@ -74,11 +117,34 @@ async function fetchJson(url, options, timeoutMs) {
 }
 
 export class UsageReporterService {
-  constructor(config) {
+  constructor(config, deps = {}) {
     this.config = config;
     this._timer = null;
+    this._accountTimer = null;
     this._running = false;
     this._inFlight = null;
+
+    const initialState = loadStateFile(config.stateFile);
+    this.accountTracker =
+      deps.accountTracker ||
+      new AccountTracker({
+        appStoragePath: config.appStoragePath,
+        cliLogPath: config.cliLogPath,
+        initialWindows: initialState.account_windows,
+      });
+
+    this.quotaSync =
+      deps.quotaSync ||
+      new QuotaSyncService({
+        enabled: config.syncOfficialQuota,
+        minIntervalSeconds: config.quotaSyncInterval,
+        timeoutMs: config.timeoutMs,
+        agyBinPath: config.agyBinPath,
+      });
+
+    this._serverClientConfigFetched = false;
+    this._serverBoundEmailHash = null;
+    this._lastClientConfigFetchMs = 0;
 
     this.startedAt = null;
     this.lastReportAt = null;
@@ -86,11 +152,97 @@ export class UsageReporterService {
     this.errorCount = 0;
     this.totalReportRuns = 0;
     this.totalRecordsReported = 0;
+    this.totalRecordsSkippedOtherAccount = 0;
+    this.lastRunSkippedOtherAccount = 0;
     this.totalEquivalentPoints = 0;
   }
 
   isRunning() {
     return this._running;
+  }
+
+  getEffectiveBoundEmailHash() {
+    if (this._serverBoundEmailHash) return this._serverBoundEmailHash;
+    return this.config.localBoundEmailHash || null;
+  }
+
+  async refreshClientConfig({ force = false } = {}) {
+    if (!this.config.apiToken) return null;
+    const nowMs = Date.now();
+    if (!force && this._serverClientConfigFetched && nowMs - this._lastClientConfigFetchMs < 30000) {
+      return { bound_email_hash: this._serverBoundEmailHash };
+    }
+    try {
+      const data = await fetchJson(
+        `${this.config.serverUrl}/api/client-config`,
+        {
+          method: "GET",
+          headers: {
+            "X-API-Token": this.config.apiToken,
+          },
+        },
+        this.config.timeoutMs
+      );
+      this._serverClientConfigFetched = true;
+      this._lastClientConfigFetchMs = Date.now();
+      this._serverBoundEmailHash = normalizeEmailHash(data?.bound_email_hash);
+      return data;
+    } catch {
+      // Fault-tolerant fallback (e.g. older V2.0 backend or transient network hiccup).
+      return null;
+    }
+  }
+
+  async _sendAccountStateChange(change, desktopMode, cliMode) {
+    if (!this.config.apiToken) return;
+    try {
+      await fetchJson(
+        `${this.config.serverUrl}/api/account-state`,
+        {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "X-API-Token": this.config.apiToken,
+          },
+          body: JSON.stringify({
+            device_name: this.config.deviceName,
+            surface: change.surface,
+            mode: change.mode,
+            event_time: change.event_time,
+            desktop_mode: desktopMode,
+            cli_mode: cliMode,
+            client_type: this.config.clientType,
+            client_version: CLIENT_VERSION,
+          }),
+        },
+        this.config.timeoutMs
+      );
+    } catch {
+      // Never crash background poller on account-state upload error.
+    }
+  }
+
+  async pollAccountState({ persist = true, reportChanges = true } = {}) {
+    const boundHash = this.getEffectiveBoundEmailHash();
+    const pollRes = this.accountTracker.poll(boundHash);
+
+    if (persist && pollRes.stateChanged) {
+      try {
+        const curState = loadStateFile(this.config.stateFile);
+        curState.account_windows = pollRes.account_windows;
+        saveStateFile(this.config.stateFile, curState);
+      } catch {
+        // Ignore transient state save errors during background account polling.
+      }
+    }
+
+    if (reportChanges && this.config.apiToken && pollRes.changes.length > 0) {
+      for (const ch of pollRes.changes) {
+        await this._sendAccountStateChange(ch, pollRes.desktop_mode, pollRes.cli_mode);
+      }
+    }
+
+    return pollRes;
   }
 
   start() {
@@ -99,13 +251,21 @@ export class UsageReporterService {
     this.startedAt = utcNowIso();
 
     // Run an initial report asynchronously without blocking MCP handshake.
-    this.reportNow({ dryRun: false }).catch(() => {});
+    this.reportNow({ dryRun: false, waitForQuotaSync: false }).catch(() => {});
 
     this._timer = setInterval(() => {
-      this.reportNow({ dryRun: false }).catch(() => {});
+      this.reportNow({ dryRun: false, waitForQuotaSync: false }).catch(() => {});
     }, this.config.pollInterval * 1000);
     if (typeof this._timer.unref === "function") {
       this._timer.unref();
+    }
+
+    // Lightweight 15s dual-surface account state poller.
+    this._accountTimer = setInterval(() => {
+      this.pollAccountState({ persist: true, reportChanges: true }).catch(() => {});
+    }, this.config.accountPollInterval * 1000);
+    if (typeof this._accountTimer.unref === "function") {
+      this._accountTimer.unref();
     }
   }
 
@@ -115,9 +275,13 @@ export class UsageReporterService {
       clearInterval(this._timer);
       this._timer = null;
     }
+    if (this._accountTimer) {
+      clearInterval(this._accountTimer);
+      this._accountTimer = null;
+    }
   }
 
-  async reportNow({ dryRun = false, fromBeginning = false } = {}) {
+  async reportNow({ dryRun = false, fromBeginning = false, waitForQuotaSync = true } = {}) {
     // Serialize concurrent scans so offsets don't race.
     if (this._inFlight) {
       try {
@@ -126,7 +290,7 @@ export class UsageReporterService {
         // ignore prior error before starting next run
       }
     }
-    const runPromise = this._executeReport({ dryRun, fromBeginning });
+    const runPromise = this._executeReport({ dryRun, fromBeginning, waitForQuotaSync });
     this._inFlight = runPromise;
     try {
       return await runPromise;
@@ -135,18 +299,38 @@ export class UsageReporterService {
     }
   }
 
-  async _executeReport({ dryRun, fromBeginning }) {
+  async _executeReport({ dryRun, fromBeginning, waitForQuotaSync = true }) {
+    if (!dryRun && this.config.apiToken) {
+      await this.refreshClientConfig({ force: true });
+    }
+
+    const boundHash = this.getEffectiveBoundEmailHash();
+    const pollRes = await this.pollAccountState({
+      persist: false,
+      reportChanges: !dryRun && Boolean(this.config.apiToken),
+    });
+
+    const accountFilter = boundHash
+      ? {
+          isTimestampAllowed: (surface, ts) =>
+            this.accountTracker.isTimestampAllowed(surface, ts, boundHash),
+        }
+      : null;
+
     const scan = scanIncremental({
       logDirs: this.config.logDirs,
       stateFile: this.config.stateFile,
       fromBeginning,
+      accountFilter,
     });
+    scan.new_state.account_windows = pollRes.account_windows;
 
     const summary = {
       files_discovered: scan.files_discovered,
       files_skipped_mirrors: scan.files_skipped_mirrors,
       files_with_new_bytes: scan.files_with_new_bytes,
       raw_records_parsed: scan.raw_records_parsed,
+      records_skipped_other_account: scan.records_skipped_other_account,
       aggregated_buckets: scan.aggregated_buckets,
       total_turns: scan.total_turns,
       total_input_tokens: scan.total_input_tokens,
@@ -155,6 +339,12 @@ export class UsageReporterService {
       total_cache_read_tokens: scan.total_cache_read_tokens,
       estimated_equivalent_points: scan.estimated_equivalent_points,
       models: scan.models,
+      account_filter_enabled: Boolean(boundHash),
+      account_status: pollRes.account_status,
+      account_modes: {
+        desktop: pollRes.desktop_mode,
+        cli: pollRes.cli_mode,
+      },
     };
 
     if (dryRun) {
@@ -197,6 +387,9 @@ export class UsageReporterService {
               device_name: this.config.deviceName,
               client_type: this.config.clientType,
               client_version: CLIENT_VERSION,
+              desktop_mode: pollRes.desktop_mode,
+              cli_mode: pollRes.cli_mode,
+              account_status: pollRes.account_status,
               records: scan.aggregated_records,
             }),
           },
@@ -216,22 +409,43 @@ export class UsageReporterService {
               client_type: this.config.clientType,
               client_version: CLIENT_VERSION,
               status: "active",
+              desktop_mode: pollRes.desktop_mode,
+              cli_mode: pollRes.cli_mode,
+              account_status: pollRes.account_status,
             }),
           },
           this.config.timeoutMs
         );
       }
 
-      // Persist offsets ONLY after HTTP 2xx succeeds.
+      // Persist offsets & account_windows ONLY after HTTP 2xx succeeds.
       saveStateFile(this.config.stateFile, scan.new_state);
 
       this.lastReportAt = utcNowIso();
       this.totalReportRuns += 1;
       this.totalRecordsReported += scan.raw_records_parsed;
+      this.lastRunSkippedOtherAccount = scan.records_skipped_other_account;
+      this.totalRecordsSkippedOtherAccount += scan.records_skipped_other_account;
       this.totalEquivalentPoints = Number(
         (this.totalEquivalentPoints + scan.estimated_equivalent_points).toFixed(4)
       );
       this.lastError = null;
+
+      // Trigger official `agy usage --json` quota sync if due (strictly guarded against cross-pool).
+      const quotaPromise = this.quotaSync.syncIfDue({
+        serverUrl: this.config.serverUrl,
+        apiToken: this.config.apiToken,
+        deviceName: this.config.deviceName,
+        boundEmailHash: boundHash,
+        cliMode: pollRes.cli_mode,
+      });
+      let quotaSyncRes;
+      if (waitForQuotaSync) {
+        quotaSyncRes = await quotaPromise;
+      } else {
+        quotaPromise.catch(() => {});
+        quotaSyncRes = { ok: true, synced: false, status: "triggered_async" };
+      }
 
       return {
         ok: true,
@@ -241,6 +455,7 @@ export class UsageReporterService {
         server_url: this.config.serverUrl,
         log_dirs: this.config.logDirs,
         server_response: serverResponse,
+        official_quota_sync: quotaSyncRes,
         ...summary,
       };
     } catch (err) {
@@ -260,14 +475,22 @@ export class UsageReporterService {
 
   async fetchMyUsage({ skipSync = false } = {}) {
     let syncNote = null;
+    let skippedThisRun = 0;
+
     if (!skipSync) {
-      const syncRes = await this.reportNow({ dryRun: false });
+      const syncRes = await this.reportNow({ dryRun: false, waitForQuotaSync: false });
+      skippedThisRun = Number(syncRes.records_skipped_other_account || 0);
       if (!syncRes.ok) {
         syncNote = `本地增量同步失败（${syncRes.error}），以下为服务端已有数据`;
       } else if (syncRes.reported) {
-        syncNote = `已先同步本地新增 ${syncRes.raw_records_parsed} 条记录（约 ${syncRes.estimated_equivalent_points} pt）`;
+        syncNote = `已先同步本地新增 ${syncRes.raw_records_parsed} 条记录（约 ${syncRes.estimated_equivalent_points} pt）${
+          skippedThisRun > 0 ? `，已跳过非车队号记录 ${skippedThisRun} 条` : ""
+        }`;
       } else {
-        syncNote = "本地暂无新增记录，已发送在线心跳";
+        syncNote =
+          skippedThisRun > 0
+            ? `本地新增 ${skippedThisRun} 条非车队号记录已自动跳过，已发送在线心跳`
+            : "本地暂无新增记录，已发送在线心跳";
       }
     }
 
@@ -287,11 +510,21 @@ export class UsageReporterService {
       this.config.timeoutMs
     );
 
-    return { data, syncNote };
+    const boundHash = this.getEffectiveBoundEmailHash();
+    const localMeta = {
+      account_filter_enabled: Boolean(boundHash || data?.member?.account_filter_enabled),
+      account_status: this.accountTracker.getAccountStatus(boundHash),
+      account_modes: this.accountTracker.getModes(),
+      records_skipped_this_run: skippedThisRun,
+      records_skipped_total: this.totalRecordsSkippedOtherAccount,
+    };
+
+    return { data, syncNote, localMeta };
   }
 
   getStatus() {
     const existingDirs = this.config.logDirs.filter((d) => fs.existsSync(d));
+    const boundHash = this.getEffectiveBoundEmailHash();
     return {
       running: this._running,
       client_type: this.config.clientType,
@@ -302,7 +535,14 @@ export class UsageReporterService {
       state_file: this.config.stateFile,
       device_name: this.config.deviceName,
       poll_interval_seconds: this.config.pollInterval,
+      account_poll_interval_seconds: this.config.accountPollInterval,
       token_configured: Boolean(this.config.apiToken),
+      account_filter_enabled: Boolean(boundHash),
+      account_status: this.accountTracker.getAccountStatus(boundHash),
+      account_modes: this.accountTracker.getModes(),
+      records_skipped_other_account: this.totalRecordsSkippedOtherAccount,
+      last_run_skipped_other_account: this.lastRunSkippedOtherAccount,
+      official_quota_sync: this.quotaSync.getStatus(),
       started_at: this.startedAt,
       last_report_at: this.lastReportAt,
       total_report_runs: this.totalReportRuns,
@@ -321,7 +561,26 @@ function fmtNum(n) {
   return String(Math.round(v));
 }
 
-export function formatMyUsageChineseReport(data, syncNote = null) {
+function fmtModeCn(mode) {
+  return { carpool: "车队号", other: "已切他号", unknown: "未知" }[mode] || String(mode || "未知");
+}
+
+function fmtResetBrief(resetIso) {
+  if (!resetIso) return "满额/未计时";
+  const ts = Date.parse(resetIso);
+  if (Number.isNaN(ts) || new Date(ts).getUTCFullYear() <= 1970) return "满额/未计时";
+  const diffMs = ts - Date.now();
+  if (diffMs <= 0) return `重置 ${resetIso}`;
+  const totalMins = Math.ceil(diffMs / 60000);
+  const days = Math.floor(totalMins / (24 * 60));
+  const hours = Math.floor((totalMins % (24 * 60)) / 60);
+  const mins = totalMins % 60;
+  if (days > 0) return `${days}天${hours}h后重置（${resetIso}）`;
+  if (hours > 0) return `${hours}h${mins}m后重置（${resetIso}）`;
+  return `${Math.max(1, mins)}m后重置（${resetIso}）`;
+}
+
+export function formatMyUsageChineseReport(data, syncNote = null, localMeta = null) {
   const m = data.member || {};
   const g = data.group || {};
   const w5 = data.windows?.rolling_5h || {};
@@ -335,6 +594,19 @@ export function formatMyUsageChineseReport(data, syncNote = null) {
   lines.push(
     `状态：${over.is_overage ? `⚠ 触发超额提醒（${(over.reasons || []).join("；")}）` : "✓ 用量均衡正常"}`
   );
+  if (localMeta) {
+    if (localMeta.account_filter_enabled) {
+      const dm = fmtModeCn(localMeta.account_modes?.desktop);
+      const cm = fmtModeCn(localMeta.account_modes?.cli);
+      const skippedPart =
+        localMeta.records_skipped_this_run > 0
+          ? `，本次跳过非车队记录 ${localMeta.records_skipped_this_run} 条`
+          : "";
+      lines.push(`账号过滤：已启用（桌面：${dm} / CLI：${cm}${skippedPart}）`);
+    } else {
+      lines.push("账号过滤：未启用（全量统计）");
+    }
+  }
   if (m.expires_at) lines.push(`车位到期日：${m.expires_at}`);
   lines.push("");
 
@@ -369,17 +641,42 @@ export function formatMyUsageChineseReport(data, syncNote = null) {
     );
   }
 
-  const snapG = data.latest_pool_snapshots?.gemini;
-  const snapT = data.latest_pool_snapshots?.third_party;
-  if (snapG || snapT) {
-    const snapParts = [];
-    if (snapG) snapParts.push(`Gemini 池剩余 ${snapG.remaining_pct}%`);
-    if (snapT) snapParts.push(`第三方池剩余 ${snapT.remaining_pct}%`);
-    lines.push(`官方池子最新快照：${snapParts.join(" | ")}`);
+  const official = data.pool_snapshots?.official_latest || null;
+  const g5 = official?.gemini?.["5h"];
+  const gw = official?.gemini?.weekly;
+  const t5 = official?.third_party?.["5h"];
+  const tw = official?.third_party?.weekly;
+
+  if (g5 || gw || t5 || tw) {
+    lines.push("");
+    lines.push("本车官方实时池子水位：");
+    if (g5 || gw) {
+      const parts = [];
+      if (g5) parts.push(`5h 剩余 ${g5.remaining_pct}%（${fmtResetBrief(g5.reset_time)}）`);
+      if (gw) parts.push(`每周剩余 ${gw.remaining_pct}%（${fmtResetBrief(gw.reset_time)}）`);
+      lines.push(`  - Gemini 池：${parts.join(" | ")}`);
+    }
+    if (t5 || tw) {
+      const parts = [];
+      if (t5) parts.push(`5h 剩余 ${t5.remaining_pct}%（${fmtResetBrief(t5.reset_time)}）`);
+      if (tw) parts.push(`每周剩余 ${tw.remaining_pct}%（${fmtResetBrief(tw.reset_time)}）`);
+      lines.push(`  - Claude & GPT 池：${parts.join(" | ")}`);
+    }
+  } else {
+    const snapG = data.latest_pool_snapshots?.gemini;
+    const snapT = data.latest_pool_snapshots?.third_party;
+    if (snapG || snapT) {
+      const snapParts = [];
+      if (snapG) snapParts.push(`Gemini 池剩余 ${snapG.remaining_pct}%`);
+      if (snapT) snapParts.push(`第三方池剩余 ${snapT.remaining_pct}%`);
+      lines.push(`官方池子最新快照：${snapParts.join(" | ")}`);
+    }
   }
 
   lines.push("");
   lines.push(`本车脱敏公平看板：${g.share_url || g.share_path || ""}`);
-  lines.push("（透明承诺：仅统计模型名与 Token 数字，不采集任何对话正文、思考过程或凭证。）");
+  lines.push(
+    "（透明承诺：仅统计模型名与 Token 数字，切号过滤仅在本地做 SHA-256 哈希比对，绝不上传其他私人邮箱、对话正文、思考过程或任何凭证。）"
+  );
   return lines.join("\n");
 }

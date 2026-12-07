@@ -21,7 +21,7 @@ const TOOLS = [
   {
     name: "my_usage",
     description:
-      "查询我自己在所属反重力（Antigravity）家庭组的近 5 小时 / 今日 / 近 7 天额度消耗、占全车百分比、全车参考预算进度、是否超额提醒，以及本车脱敏公平看板链接。默认会先同步一次本地新增增量。",
+      "查询我自己在所属反重力（Antigravity）家庭组的近 5 小时 / 今日 / 近 7 天额度消耗、占全车百分比、本车官方实时 5h/每周池子剩余水位、账号过滤状态、是否超额提醒，以及本车脱敏公平看板链接。默认会先同步一次本地新增增量。",
     inputSchema: {
       type: "object",
       properties: {
@@ -37,7 +37,7 @@ const TOOLS = [
   {
     name: "usage_reporter_status",
     description:
-      "查看当前本地透明采集器状态、扫描目录、上次上报时间、累计上报次数与错误计数（绝不回显 API Token）。",
+      "查看当前本地透明采集器状态、扫描目录、双端账号过滤状态、跳过的非车队记录数、官方池子自动同步状态、上次上报时间与错误计数（绝不回显 API Token 或任何邮箱明文）。",
     inputSchema: {
       type: "object",
       properties: {},
@@ -119,8 +119,8 @@ export function createUsageMcpServer(service = null) {
     if (toolName === "my_usage") {
       const skipSync = Boolean(args.skip_sync);
       try {
-        const { data, syncNote } = await svc.fetchMyUsage({ skipSync });
-        const reportText = formatMyUsageChineseReport(data, syncNote);
+        const { data, syncNote, localMeta } = await svc.fetchMyUsage({ skipSync });
+        const reportText = formatMyUsageChineseReport(data, syncNote, localMeta);
         return {
           content: [
             {

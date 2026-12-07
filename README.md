@@ -55,16 +55,26 @@ npm install -g github:853126386/antigravity-usage-mcp && antigravity-usage-mcp s
 
 ### 内置 3 个透明 MCP 工具
 
-1. **`my_usage`**：先同步本地最新增量（可选 `skip_sync: true` 跳过），返回本人在当前车队的近 5h / 今日 / 近 7d 消耗点数、占全车百分比、全车参考预算进度、是否超额提醒，以及本车脱敏公平看板链接。
-2. **`usage_reporter_status`**：查看当前本地采集器运行状态、扫描目录、上次上报时间、累计上报次数与错误计数（**绝不回显 API Token**）。
+1. **`my_usage`**：先同步本地最新增量（可选 `skip_sync: true` 跳过），返回本人在当前车队的近 5h / 今日 / 近 7d 消耗点数、占全车百分比、本车官方实时 5h / 每周池子水位与重置倒计时、当前账号过滤状态与本次跳过条数、是否超额提醒，以及本车脱敏公平看板链接。
+2. **`usage_reporter_status`**：查看当前本地采集器运行状态、扫描目录、双端账号过滤模式（`desktop` / `cli`）、累计跳过的非车队记录数、官方池子自动同步状态、上次上报时间与错误计数（**绝不回显 API Token 或任何邮箱明文**）。
 3. **`usage_report_now`**：手动触发一次本地 Antigravity JSONL 增量扫描与上报（支持 `dry_run: true` 仅本地估算，不上报也不修改状态文件）。
+
+### V2.1 核心特性：双端自动切号过滤 & 官方池子实时水位同步
+
+1. **双端自动邮箱哈希比对 + `created_at` 时间窗过滤**：
+   - 当车主在后台为你的车位绑定上车 Google 邮箱后，插件会通过 `/api/client-config` 仅拉取该邮箱的 **SHA-256 哈希值**（不含明文邮箱）。
+   - 插件每 15 秒轻量读取桌面端 `app_storage.json`（`agy.onboarding.lastLoginUsername`）与 CLI `cli.log` 的最近登录记录，在**本机做规范化小写 + SHA-256 比对**，仅记录“在车队号 / 已切他号 / 未知”的时间窗。
+   - 切到你自己的其他私人账号时，对应时间窗外的对话记录会被自动跳过，不计入车队用量；且**绝不把任何非车队私人邮箱写入本地状态文件、日志或上传至服务器**。
+2. **`agy usage --json` 官方总池实时水位自动同步**：
+   - 当本机安装有 `agy` CLI 时，插件默认每 5 分钟同步一次官方 Gemini 池与 Claude & GPT 池的 5 小时 / 每周剩余百分比及重置倒计时。
+   - **严格防串池保护**：当开启账号过滤时，**仅在 CLI 当前已验证为车队号（`carpool`）时**才会同步官方池子快照；切换到个人号时坚决跳过。可通过环境变量 `USAGE_SYNC_OFFICIAL_QUOTA=false` 关闭。
 
 ### 隐私与透明承诺
 
 本插件全部代码开源，可直接审计：
 - **仅扫描本地 JSONL 日志**：自动探测 `~/.gemini/antigravity/brain`（IDE / 桌面端）与 `~/.gemini/antigravity-cli/brain`（CLI）下的 `transcript.jsonl`，自动跳过 `transcript_full.jsonl` 与 `chunks/` 镜像文件。
-- **仅上报数字元数据**：模型名、思考档位、输入/输出/思考/缓存 Token 数、轮次、时间戳与设备心跳。
-- **绝不触碰隐私**：不读取、不留存、不上传任何凭证、Cookie、OAuth Token、对话正文、思考过程、工具参数或源代码。
+- **仅上报数字与状态元数据**：模型名、思考档位、输入/输出/思考/缓存 Token 数、轮次、时间戳、设备心跳，以及纯枚举状态（`carpool` / `other` / `unknown`）。
+- **绝不触碰隐私与凭证**：绝不读取系统钥匙串（Keychain / Windows Credential Manager）、Cookie、OAuth Token，绝不采集对话正文、思考过程、工具参数或源代码，绝不留存或上传任何非车队私人邮箱。
 
 ## 一键卸载
 

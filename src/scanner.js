@@ -403,10 +403,36 @@ function isPathInside(childPath, parentPath) {
 }
 
 /**
+ * Classify which Antigravity surface a JSONL file belongs to:
+ * - `~/.gemini/antigravity/brain` -> "desktop"
+ * - `~/.gemini/antigravity-cli/brain` -> "cli"
+ * - Any other custom log directory -> "custom"
+ */
+export function classifyFileSurface(filePath, homeDir = os.homedir()) {
+  if (!filePath) return "custom";
+  const resolved = path.resolve(expandHome(filePath));
+  const cliRoot = path.resolve(homeDir, ".gemini", "antigravity-cli", "brain");
+  const desktopRoot = path.resolve(homeDir, ".gemini", "antigravity", "brain");
+
+  if (isPathInside(resolved, cliRoot)) return "cli";
+  if (isPathInside(resolved, desktopRoot)) return "desktop";
+
+  const norm = resolved.replace(/\\/g, "/");
+  const cmp = process.platform === "win32" ? norm.toLowerCase() : norm;
+  if (cmp.includes("/.gemini/antigravity-cli/brain/") || cmp.includes("/antigravity-cli/brain/")) {
+    return "cli";
+  }
+  if (cmp.includes("/.gemini/antigravity/brain/") || cmp.includes("/antigravity/brain/")) {
+    return "desktop";
+  }
+  return "custom";
+}
+
+/**
  * Recursively discover `.jsonl` files across one or more log directories while
  * deduplicating Antigravity's mirror copies (`transcript_full.jsonl` and `chunks/`).
  */
-export function discoverJsonlFiles(logDirs) {
+export function discoverJsonlFiles(logDirs, homeDir = os.homedir()) {
   const dirs = Array.isArray(logDirs) ? logDirs : [logDirs];
   const transcriptLogDirs = new Set();
   const allJsonlSet = new Set();
@@ -442,6 +468,7 @@ export function discoverJsonlFiles(logDirs) {
 
   const allJsonl = Array.from(allJsonlSet).sort();
   const selected = [];
+  const entries = [];
   let skipped = 0;
 
   for (const filePath of allJsonl) {
@@ -467,9 +494,10 @@ export function discoverJsonlFiles(logDirs) {
     }
 
     selected.push(filePath);
+    entries.push({ path: filePath, surface: classifyFileSurface(filePath, homeDir) });
   }
 
-  return { selected, skipped };
+  return { selected, entries, skipped };
 }
 
 export function aggregateRecords(records) {
@@ -625,17 +653,31 @@ function readIncrementalJsonlFile(filePath, savedOffset, initialLastModel) {
   return { newOffset, lastModel, parsedRecords };
 }
 
-export function scanIncremental({ logDirs, stateFile, fromBeginning = false }) {
+export function scanIncremental({
+  logDirs,
+  stateFile,
+  fromBeginning = false,
+  accountFilter = null,
+  homeDir = os.homedir(),
+}) {
+  const loadedState = loadStateFile(stateFile);
   const state = fromBeginning
-    ? { version: 1, files: {} }
-    : structuredClone(loadStateFile(stateFile));
+    ? {
+        version: 1,
+        files: {},
+        ...(loadedState.account_windows ? { account_windows: structuredClone(loadedState.account_windows) } : {}),
+      }
+    : structuredClone(loadedState);
   if (!state.files || typeof state.files !== "object") state.files = {};
 
-  const { selected, skipped } = discoverJsonlFiles(logDirs);
+  const { selected, entries, skipped } = discoverJsonlFiles(logDirs, homeDir);
   const parsedRecords = [];
   let filesWithNewBytes = 0;
+  let recordsSkippedOtherAccount = 0;
 
-  for (const filePath of selected) {
+  for (const fileEntry of entries) {
+    const filePath = fileEntry.path;
+    const surface = fileEntry.surface;
     let st;
     try {
       st = fs.statSync(filePath);
@@ -668,11 +710,24 @@ export function scanIncremental({ logDirs, stateFile, fromBeginning = false }) {
       continue;
     }
 
-    for (const r of readRes.parsedRecords) parsedRecords.push(r);
+    for (const r of readRes.parsedRecords) {
+      if (accountFilter) {
+        const allowed =
+          typeof accountFilter === "function"
+            ? Boolean(accountFilter(surface, r.timestamp))
+            : Boolean(accountFilter.isTimestampAllowed(surface, r.timestamp));
+        if (!allowed) {
+          recordsSkippedOtherAccount += 1;
+          continue;
+        }
+      }
+      parsedRecords.push(r);
+    }
     state.files[filePath] = {
       offset: readRes.newOffset,
       inode: fileInode,
       last_model: readRes.lastModel,
+      surface,
       updated_at: utcNowIso(),
     };
   }
@@ -734,6 +789,7 @@ export function scanIncremental({ logDirs, stateFile, fromBeginning = false }) {
     files_skipped_mirrors: skipped,
     files_with_new_bytes: filesWithNewBytes,
     raw_records_parsed: parsedRecords.length,
+    records_skipped_other_account: recordsSkippedOtherAccount,
     aggregated_buckets: aggregated.length,
     aggregated_records: aggregated,
     total_turns: totalTurns,

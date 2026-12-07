@@ -183,18 +183,30 @@ function printHelp(subcommand = null) {
       "  -v, --version                  显示版本号 / Show version",
       "  -h, --help                     显示帮助信息 / Show help",
       "",
-      "隐私承诺：仅读取本地 JSONL 中的模型名与 Token 数字，绝不上传对话正文、思考正文、源码或凭证。",
+      "V2.1 自动切号过滤与官方池子同步环境变量（均可选）：",
+      "  USAGE_ACCOUNT_POLL_INTERVAL    双端账号状态检查间隔秒数（默认 15）",
+      "  USAGE_SYNC_OFFICIAL_QUOTA      是否通过 agy usage --json 自动同步官方池子水位（默认 true）",
+      "  USAGE_QUOTA_SYNC_INTERVAL      官方池子水位最小同步间隔秒数（默认 300）",
+      "  ANTIGRAVITY_APP_STORAGE_PATH   覆盖桌面端 app_storage.json 路径",
+      "  ANTIGRAVITY_CLI_LOG_PATH       覆盖 CLI cli.log 路径",
+      "  USAGE_BOUND_EMAIL / _HASH      本地测试用上车邮箱/SHA-256 哈希（优先使用服务端下发配置）",
+      "",
+      "隐私承诺：仅读取本地 JSONL 中的模型名与 Token 数字；切号过滤仅在本地对邮箱做 SHA-256 哈希比对，绝不保存或上传任何其他私人邮箱、对话正文、思考过程或凭证。",
       "",
     ].join("\n")
   );
 }
 
 function printDryRunSummary(res) {
+  const skippedPart =
+    res.records_skipped_other_account > 0
+      ? `（跳过非车队号记录 ${res.records_skipped_other_account} 条）`
+      : "";
   const lines = [
     "=== Antigravity 本地增量用量扫描（Dry-Run，未上报、未修改状态） ===",
     `扫描目录：${res.log_dirs.join(" , ")}`,
     `发现 JSONL：${res.files_discovered} 个（跳过镜像 ${res.files_skipped_mirrors} 个，新增字节文件 ${res.files_with_new_bytes} 个）`,
-    `解析记录：${res.raw_records_parsed} 条 -> 聚合桶 ${res.aggregated_buckets} 个`,
+    `解析记录：${res.raw_records_parsed} 条${skippedPart} -> 聚合桶 ${res.aggregated_buckets} 个`,
     `Token 汇总：输入 ${res.total_input_tokens} | 输出 ${res.total_output_tokens} | 思考 ${res.total_thinking_tokens} | 缓存 ${res.total_cache_read_tokens} | 轮次 ${res.total_turns}`,
     `预估等效点数：${res.estimated_equivalent_points} pt`,
   ];
@@ -306,8 +318,12 @@ async function main() {
       process.exitCode = 1;
       return;
     } else {
+      const skippedStr =
+        res.records_skipped_other_account > 0
+          ? ` | 跳过非车队号：${res.records_skipped_other_account} 条`
+          : "";
       process.stdout.write(
-        `=== 上报成功 ===\n服务端：${res.server_url}\n解析记录：${res.raw_records_parsed} 条 | 聚合桶：${res.aggregated_buckets} 个 | 预估点数：${res.estimated_equivalent_points} pt | 心跳已更新\n`
+        `=== 上报成功 ===\n服务端：${res.server_url}\n解析记录：${res.raw_records_parsed} 条${skippedStr} | 聚合桶：${res.aggregated_buckets} 个 | 预估点数：${res.estimated_equivalent_points} pt | 心跳已更新\n`
       );
     }
     if (!res.ok) process.exitCode = 1;
@@ -318,9 +334,9 @@ async function main() {
     const config = loadReporterConfig({ ...overrides, clientType: "cli-node" });
     const svc = new UsageReporterService(config);
     try {
-      const { data, syncNote } = await svc.fetchMyUsage({ skipSync: false });
+      const { data, syncNote, localMeta } = await svc.fetchMyUsage({ skipSync: false });
       if (opts.json) process.stdout.write(JSON.stringify(data, null, 2) + "\n");
-      else process.stdout.write(formatMyUsageChineseReport(data, syncNote) + "\n");
+      else process.stdout.write(formatMyUsageChineseReport(data, syncNote, localMeta) + "\n");
     } catch (err) {
       process.stderr.write(`查询个人额度失败：${err?.message || String(err)}\n`);
       process.exitCode = 1;

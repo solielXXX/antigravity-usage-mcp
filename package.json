@@ -1,6 +1,6 @@
 {
   "name": "antigravity-usage-mcp",
-  "version": "2.0.0",
+  "version": "2.1.0",
   "description": "Cross-platform transparent Antigravity usage reporter & MCP server (metadata only, zero private content)",
   "type": "module",
   "license": "MIT",
