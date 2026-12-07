@@ -7,18 +7,18 @@
 先确保本机已安装 [Node.js 18+](https://nodejs.org/)，然后在终端（macOS 终端 / Windows PowerShell）粘贴执行：
 
 ```bash
-npm install -g github:853126386/antigravity-usage-mcp && antigravity-usage-mcp setup --server https://your-server.example.com --token agm_your_token
+npm install -g github:solielXXX/antigravity-usage-mcp && antigravity-usage-mcp setup --server https://your-server.example.com --token agm_your_token
 ```
 
 > 也可直接使用 `npx` 免全局安装一键配置：
 > ```bash
-> npx -y github:853126386/antigravity-usage-mcp setup --server https://your-server.example.com --token agm_your_token
+> npx -y github:solielXXX/antigravity-usage-mcp setup --server https://your-server.example.com --token agm_your_token
 > ```
 
 执行 `setup` 时会自动完成：
 1. 定位 `~/.gemini/config/mcp_config.json`（macOS / Linux / Windows 自动适配，父目录不存在自动创建）。
 2. 若原文件已存在，先在同目录备份为 `mcp_config.json.bak.<timestamp>`，完整保留你原有的其他 MCP 配置。
-3. 默认写入本地 Node 绝对路径启动（最快最稳，避免 GUI 客户端找不到 PATH）；若检测到是在 `npx` 临时缓存目录（`_npx`）下运行，会自动切换为 `npx -y github:853126386/antigravity-usage-mcp`，防止临时目录被清理导致失效。
+3. 默认写入本地 Node 绝对路径启动（最快最稳，避免 GUI 客户端找不到 PATH）；若检测到是在 `npx` 临时缓存目录（`_npx`）下运行，会自动切换为 `npx -y github:solielXXX/antigravity-usage-mcp`，防止临时目录被清理导致失效。
 4. 写入后立即调用 `GET /api/my-usage` 验证连通性与 Token 有效性，并打印你当前的额度摘要与本车脱敏看板链接。
 
 常用可选参数：
@@ -37,7 +37,7 @@ npm install -g github:853126386/antigravity-usage-mcp && antigravity-usage-mcp s
     "antigravity-usage-monitor": {
       "disabled": false,
       "command": "npx",
-      "args": ["-y", "github:853126386/antigravity-usage-mcp"],
+      "args": ["-y", "github:solielXXX/antigravity-usage-mcp"],
       "env": {
         "USAGE_SERVER_URL": "https://your-server.example.com",
         "USAGE_API_TOKEN": "agm_your_token",

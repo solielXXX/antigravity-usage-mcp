@@ -14,7 +14,7 @@ import { fileURLToPath } from "node:url";
 import { expandHome } from "./scanner.js";
 
 export const MCP_SERVER_KEY = "antigravity-usage-monitor";
-export const DEFAULT_GITHUB_REPO = "853126386/antigravity-usage-mcp";
+export const DEFAULT_GITHUB_REPO = "solielXXX/antigravity-usage-mcp";
 export const DEFAULT_GITHUB_SPEC = `github:${DEFAULT_GITHUB_REPO}`;
 export const DEFAULT_POLL_INTERVAL = 300;
 
