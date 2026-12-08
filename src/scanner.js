@@ -13,7 +13,15 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import crypto from "node:crypto";
-import { ORCA_SURFACE, getDefaultOrcaSessionsRoot, isOrcaBrainFile, locateOrcaSession } from "./orca-sessions.js";
+import {
+  ORCA_SURFACE,
+  OTHER_AGY_SURFACE,
+  getDefaultOrcaSessionsRoot,
+  isOrcaBrainFile,
+  locateAgyDataDir,
+  locateOrcaSession,
+  looksLikeAgyDataDir,
+} from "./agy-data-dirs.js";
 import {
   calculateEquivalentPoints,
   estimateTokensFromText,
@@ -410,6 +418,7 @@ function isPathInside(childPath, parentPath) {
  * - `~/.gemini/antigravity/brain` -> "desktop"
  * - `~/.gemini/antigravity-cli/brain` -> "cli"
  * - `.../Orca/agy-sessions/<session>/brain` -> "orca" (account checked per session)
+ * - `<any other agy data folder>/brain` -> "agy-other" (account checked per folder)
  * - Any other custom log directory -> "custom"
  */
 export function classifyFileSurface(filePath, homeDir = os.homedir()) {
@@ -421,6 +430,8 @@ export function classifyFileSurface(filePath, homeDir = os.homedir()) {
   if (isPathInside(resolved, cliRoot)) return "cli";
   if (isPathInside(resolved, desktopRoot)) return "desktop";
   if (isOrcaBrainFile(resolved)) return ORCA_SURFACE;
+  const dataDir = locateAgyDataDir(resolved);
+  if (dataDir && looksLikeAgyDataDir(dataDir)) return OTHER_AGY_SURFACE;
 
   const norm = resolved.replace(/\\/g, "/");
   const cmp = process.platform === "win32" ? norm.toLowerCase() : norm;

@@ -37,7 +37,7 @@ import {
   isQuotaShareLive,
   quotaShareLevel,
 } from "./display-format.js";
-import { ORCA_SURFACE, isOrcaRecordAllowed } from "./orca-sessions.js";
+import { ORCA_SURFACE, OTHER_AGY_SURFACE, discoverAgyDataDirs, isSeparateDataDirRecordAllowed } from "./agy-data-dirs.js";
 import {
   buildCachePatchFromMyUsage,
   resolveStatusCachePath,
@@ -48,6 +48,7 @@ import {
 export const CLIENT_VERSION = "2.2.0";
 export const CLIENT_TYPE = "mcp-node";
 export const DEFAULT_ACCOUNT_POLL_INTERVAL = 15;
+const DISCOVERY_TTL_MS = 10 * 60 * 1000;
 
 export function loadReporterConfig(overrides = {}, env = process.env) {
   const serverUrl = String(overrides.serverUrl ?? env.USAGE_SERVER_URL ?? "http://127.0.0.1:8787")
@@ -55,6 +56,12 @@ export function loadReporterConfig(overrides = {}, env = process.env) {
     .replace(/\/+$/, "");
   const apiToken = String(overrides.apiToken ?? env.USAGE_API_TOKEN ?? "").trim();
   const logDirs = resolveLogDirs(env, overrides.logDirs);
+  // With the default folders, also look for agy data folders of other programs.
+  const explicitDirs =
+    (Array.isArray(overrides.logDirs) && overrides.logDirs.length > 0) ||
+    Boolean(env.ANTIGRAVITY_LOG_DIRS && env.ANTIGRAVITY_LOG_DIRS.trim()) ||
+    Boolean(env.ANTIGRAVITY_LOG_DIR && env.ANTIGRAVITY_LOG_DIR.trim());
+  const autoDiscoverDirs = overrides.autoDiscoverDirs ?? (!explicitDirs && env.ANTIGRAVITY_DISCOVER_DIRS !== "0");
   const pollIntervalRaw = overrides.pollInterval ?? env.USAGE_POLL_INTERVAL ?? "300";
   const pollInterval = Math.max(5, parseInt(String(pollIntervalRaw), 10) || 300);
   const accountPollRaw =
@@ -101,6 +108,7 @@ export function loadReporterConfig(overrides = {}, env = process.env) {
     serverUrl,
     apiToken,
     logDirs,
+    autoDiscoverDirs,
     pollInterval,
     accountPollInterval,
     stateFile,
@@ -186,6 +194,8 @@ export class UsageReporterService {
     this.lastRunSkippedOtherAccount = 0;
     this.totalEquivalentPoints = 0;
     this._lastShareRefreshMs = 0;
+    this._discoverAgyDataDirs = deps.discoverAgyDataDirs || discoverAgyDataDirs;
+    this._discoveredDirs = null; // { at, dirs }
   }
 
   isRunning() {
@@ -453,6 +463,27 @@ export class UsageReporterService {
     }
   }
 
+  /**
+   * Folders to scan: the configured ones plus agy data folders other programs made
+   * (looked up again every few minutes, so a newly installed tool is picked up).
+   */
+  getScanLogDirs() {
+    if (!this.config.autoDiscoverDirs) return this.config.logDirs;
+    const now = Date.now();
+    if (!this._discoveredDirs || now - this._discoveredDirs.at > DISCOVERY_TTL_MS) {
+      let found = [];
+      try {
+        found = this._discoverAgyDataDirs({
+          exclude: this.config.logDirs.map((d) => (path.basename(d) === "brain" ? path.dirname(d) : d)),
+        });
+      } catch {
+        found = [];
+      }
+      this._discoveredDirs = { at: now, dirs: found.map((d) => path.join(d, "brain")) };
+    }
+    return [...this.config.logDirs, ...this._discoveredDirs.dirs];
+  }
+
   async _executeReport({ dryRun, fromBeginning, waitForQuotaSync = true }) {
     const baseFail = (errMsg, extra = {}) => {
       this.errorCount += 1;
@@ -463,7 +494,7 @@ export class UsageReporterService {
         reported: false,
         error: errMsg,
         server_url: this.config.serverUrl,
-        log_dirs: this.config.logDirs,
+        log_dirs: this.getScanLogDirs(),
         ...extra,
       };
     };
@@ -492,15 +523,15 @@ export class UsageReporterService {
     const accountFilter = boundHash
       ? {
           isTimestampAllowed: (surface, ts, filePath) =>
-            surface === ORCA_SURFACE
-              ? isOrcaRecordAllowed(filePath, ts, boundHash)
+            surface === ORCA_SURFACE || surface === OTHER_AGY_SURFACE
+              ? isSeparateDataDirRecordAllowed(filePath, ts, boundHash)
               : this.accountTracker.isTimestampAllowed(surface, ts, boundHash),
         }
       : null;
 
     const runScan = () => {
       const scan = scanIncremental({
-        logDirs: this.config.logDirs,
+        logDirs: this.getScanLogDirs(),
         stateFile: this.config.stateFile,
         fromBeginning,
         accountFilter,
@@ -540,7 +571,7 @@ export class UsageReporterService {
         dry_run: true,
         reported: false,
         heartbeat_sent: false,
-        log_dirs: this.config.logDirs,
+        log_dirs: this.getScanLogDirs(),
         ...buildSummary(scan),
       };
     }
@@ -559,7 +590,7 @@ export class UsageReporterService {
         heartbeat_sent: false,
         skipped: "lock_busy",
         server_url: this.config.serverUrl,
-        log_dirs: this.config.logDirs,
+        log_dirs: this.getScanLogDirs(),
       };
     }
 
@@ -692,7 +723,7 @@ export class UsageReporterService {
       pending_batch_resent: pendingFlushed.sent,
       pending_batch_records: pendingFlushed.records,
       server_url: this.config.serverUrl,
-      log_dirs: this.config.logDirs,
+      log_dirs: this.getScanLogDirs(),
       server_response: serverResponse,
       official_quota_sync: quotaSyncRes,
       ...buildSummary(scan),
@@ -754,14 +785,14 @@ export class UsageReporterService {
   }
 
   getStatus() {
-    const existingDirs = this.config.logDirs.filter((d) => fs.existsSync(d));
+    const existingDirs = this.getScanLogDirs().filter((d) => fs.existsSync(d));
     const boundHash = this.getEffectiveBoundEmailHash();
     return {
       running: this._running,
       client_type: this.config.clientType,
       client_version: CLIENT_VERSION,
       server_url: this.config.serverUrl,
-      log_dirs: this.config.logDirs,
+      log_dirs: this.getScanLogDirs(),
       existing_log_dirs: existingDirs,
       state_file: this.config.stateFile,
       status_cache_file: this.config.statusCacheFile,

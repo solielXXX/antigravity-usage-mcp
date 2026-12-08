@@ -6,10 +6,12 @@ import path from "node:path";
 
 import { hashEmail } from "../src/account-tracker.js";
 import {
+  discoverAgyDataDirs,
   getDefaultOrcaSessionsRoot,
-  isOrcaRecordAllowed,
+  isSeparateDataDirRecordAllowed as isOrcaRecordAllowed,
   locateOrcaSession,
-} from "../src/orca-sessions.js";
+} from "../src/agy-data-dirs.js";
+import { UsageReporterService, loadReporterConfig } from "../src/reporter.js";
 import { classifyFileSurface, discoverJsonlFiles, getDefaultLogDirs, scanIncremental } from "../src/scanner.js";
 
 const pad = (n) => String(n).padStart(2, "0");
@@ -132,4 +134,72 @@ test("history older than the baseline in a newly discovered folder is not upload
   assert.equal(scan.raw_records_parsed, 1);
   assert.equal(scan.records_before_baseline, 1);
   assert.equal(scan.total_input_tokens, 2000);
+});
+
+test("agy data folders of other programs are found, classified and account-checked", () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "agy-home-"));
+  const appSupport = path.join(home, "Library", "Application Support");
+  const now = Date.now();
+  const signIn = new Date(now - 60 * 60 * 1000);
+  const at = new Date(now - 30 * 60 * 1000);
+
+  // Standard folders: already scanned, must not be "discovered" again.
+  for (const name of ["antigravity", "antigravity-cli"]) {
+    fs.mkdirSync(path.join(home, ".gemini", name, "brain"), { recursive: true });
+    fs.writeFileSync(path.join(home, ".gemini", name, "installation_id"), "x");
+  }
+  // Orca sessions: covered by the Orca root.
+  const orcaRoot = path.join(appSupport, "Orca", "agy-sessions");
+  makeSession(orcaRoot, "s1", { email: "car@example.com", signInAt: signIn, records: [[at, 1000]] });
+  fs.writeFileSync(path.join(orcaRoot, "s1", "installation_id"), "x");
+
+  // Some other tool running agy with its own data folder.
+  const toolRoot = path.join(appSupport, "SomeAgentApp", "agy");
+  const carFile = makeSession(toolRoot, "car", { email: "car@example.com", signInAt: signIn, records: [[at, 1000]] });
+  const otherFile = makeSession(toolRoot, "other", { email: "me@example.com", signInAt: signIn, records: [[at, 1000]] });
+  for (const id of ["car", "other"]) fs.writeFileSync(path.join(toolRoot, id, "installation_id"), "x");
+  // A tool keeping it in a dot folder in home.
+  const dotFile = makeSession(path.join(home, ".sometool"), "agy-data", {
+    email: "car@example.com",
+    signInAt: signIn,
+    records: [[at, 1000]],
+  });
+  fs.writeFileSync(path.join(home, ".sometool", "agy-data", "installation_id"), "x");
+  // Look-alike without installation_id is not an agy folder.
+  fs.mkdirSync(path.join(appSupport, "Notes", "brain"), { recursive: true });
+
+  const exclude = [
+    path.join(home, ".gemini", "antigravity"),
+    path.join(home, ".gemini", "antigravity-cli"),
+    orcaRoot,
+  ];
+  const found = discoverAgyDataDirs({ platform: "darwin", homeDir: home, env: {}, exclude });
+  assert.deepEqual(
+    found.map((d) => path.relative(home, d)).sort(),
+    [
+      path.join(".sometool", "agy-data"),
+      path.join("Library", "Application Support", "SomeAgentApp", "agy", "car"),
+      path.join("Library", "Application Support", "SomeAgentApp", "agy", "other"),
+    ].sort()
+  );
+
+  assert.equal(classifyFileSurface(carFile, home), "agy-other");
+  assert.equal(classifyFileSurface(dotFile, home), "agy-other");
+
+  const bound = hashEmail("car@example.com");
+  assert.equal(isOrcaRecordAllowed(carFile, at.toISOString(), bound), true);
+  assert.equal(isOrcaRecordAllowed(otherFile, at.toISOString(), bound), false);
+
+  // The reporter adds discovered folders only when the default folders are in use.
+  const cfg = loadReporterConfig({ logDirs: [path.join(home, ".gemini", "antigravity", "brain"), orcaRoot] }, {});
+  assert.equal(cfg.autoDiscoverDirs, false);
+  const svc = new UsageReporterService(
+    { ...cfg, autoDiscoverDirs: true },
+    { discoverAgyDataDirs: (opts) => discoverAgyDataDirs({ ...opts, platform: "darwin", homeDir: home, env: {} }) }
+  );
+  const dirs = svc.getScanLogDirs();
+  assert.ok(dirs.includes(path.join(toolRoot, "car", "brain")));
+  assert.ok(!dirs.some((d) => d.startsWith(path.join(orcaRoot, "s1"))));
+  assert.equal(loadReporterConfig({}, {}).autoDiscoverDirs, true);
+  assert.equal(loadReporterConfig({}, { ANTIGRAVITY_DISCOVER_DIRS: "0" }).autoDiscoverDirs, false);
 });
