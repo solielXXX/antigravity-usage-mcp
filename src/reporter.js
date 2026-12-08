@@ -37,6 +37,7 @@ import {
   isQuotaShareLive,
   quotaShareLevel,
 } from "./display-format.js";
+import { ORCA_SURFACE, isOrcaRecordAllowed } from "./orca-sessions.js";
 import {
   buildCachePatchFromMyUsage,
   resolveStatusCachePath,
@@ -490,8 +491,10 @@ export class UsageReporterService {
 
     const accountFilter = boundHash
       ? {
-          isTimestampAllowed: (surface, ts) =>
-            this.accountTracker.isTimestampAllowed(surface, ts, boundHash),
+          isTimestampAllowed: (surface, ts, filePath) =>
+            surface === ORCA_SURFACE
+              ? isOrcaRecordAllowed(filePath, ts, boundHash)
+              : this.accountTracker.isTimestampAllowed(surface, ts, boundHash),
         }
       : null;
 

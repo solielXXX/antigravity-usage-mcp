@@ -13,6 +13,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import crypto from "node:crypto";
+import { ORCA_SURFACE, getDefaultOrcaSessionsRoot, isOrcaBrainFile, locateOrcaSession } from "./orca-sessions.js";
 import {
   calculateEquivalentPoints,
   estimateTokensFromText,
@@ -71,10 +72,12 @@ export function splitLogDirSpec(spec) {
   return results;
 }
 
-export function getDefaultLogDirs(homeDir = os.homedir()) {
+export function getDefaultLogDirs(homeDir = os.homedir(), { platform = process.platform, env = process.env } = {}) {
   return [
     path.join(homeDir, ".gemini", "antigravity", "brain"),
     path.join(homeDir, ".gemini", "antigravity-cli", "brain"),
+    // Antigravity sessions started from Orca keep their own data folder per session.
+    getDefaultOrcaSessionsRoot({ platform, homeDir, env }),
   ];
 }
 
@@ -406,6 +409,7 @@ function isPathInside(childPath, parentPath) {
  * Classify which Antigravity surface a JSONL file belongs to:
  * - `~/.gemini/antigravity/brain` -> "desktop"
  * - `~/.gemini/antigravity-cli/brain` -> "cli"
+ * - `.../Orca/agy-sessions/<session>/brain` -> "orca" (account checked per session)
  * - Any other custom log directory -> "custom"
  */
 export function classifyFileSurface(filePath, homeDir = os.homedir()) {
@@ -416,6 +420,7 @@ export function classifyFileSurface(filePath, homeDir = os.homedir()) {
 
   if (isPathInside(resolved, cliRoot)) return "cli";
   if (isPathInside(resolved, desktopRoot)) return "desktop";
+  if (isOrcaBrainFile(resolved)) return ORCA_SURFACE;
 
   const norm = resolved.replace(/\\/g, "/");
   const cmp = process.platform === "win32" ? norm.toLowerCase() : norm;
@@ -474,6 +479,13 @@ export function discoverJsonlFiles(logDirs, homeDir = os.homedir()) {
   for (const filePath of allJsonl) {
     const parent = path.dirname(filePath);
     const baseName = path.basename(filePath);
+
+    // Inside an Orca session only conversations count (not its logs, caches or plugin data).
+    const orca = locateOrcaSession(filePath);
+    if (orca && !orca.inBrain) {
+      skipped += 1;
+      continue;
+    }
 
     if (baseName === "transcript_full.jsonl" && transcriptLogDirs.has(parent)) {
       skipped += 1;
@@ -724,6 +736,7 @@ export function scanIncremental({
   let filesWithNewBytes = 0;
   let recordsSkippedOtherAccount = 0;
   let filesBaselined = 0;
+  let recordsBeforeBaseline = 0;
 
   // First run ever (no offsets saved yet): mark everything already on disk as history,
   // so installing the plugin never uploads usage from before the install.
@@ -733,6 +746,8 @@ export function scanIncremental({
     baselineThisRun = Object.keys(state.files).length === 0;
     state.baseline_at = utcNowIso();
   }
+  const baselineParsed = !fromBeginning && state.baseline_at ? Date.parse(state.baseline_at) : NaN;
+  const baselineMs = Number.isFinite(baselineParsed) ? baselineParsed : null;
 
   for (const fileEntry of entries) {
     if (baselineThisRun) {
@@ -764,6 +779,7 @@ export function scanIncremental({
 
     const fileSize = st.size;
     const fileInode = typeof st.ino === "number" && st.ino > 0 ? st.ino : null;
+    const isNewFile = !state.files[filePath];
     const prev = state.files[filePath] || {};
     let savedOffset = Math.max(0, Math.trunc(Number(prev.offset || 0)));
     const savedInode = prev.inode ?? null;
@@ -788,11 +804,20 @@ export function scanIncremental({
     }
 
     for (const r of readRes.parsedRecords) {
+      // A file seen for the first time (e.g. in a newly supported folder such as Orca's)
+      // may hold history from before the install: do not upload that part.
+      if (isNewFile && baselineMs !== null) {
+        const ts = Date.parse(r.timestamp);
+        if (Number.isFinite(ts) && ts < baselineMs) {
+          recordsBeforeBaseline += 1;
+          continue;
+        }
+      }
       if (accountFilter) {
         const allowed =
           typeof accountFilter === "function"
-            ? Boolean(accountFilter(surface, r.timestamp))
-            : Boolean(accountFilter.isTimestampAllowed(surface, r.timestamp));
+            ? Boolean(accountFilter(surface, r.timestamp, filePath))
+            : Boolean(accountFilter.isTimestampAllowed(surface, r.timestamp, filePath));
         if (!allowed) {
           recordsSkippedOtherAccount += 1;
           continue;
@@ -868,6 +893,7 @@ export function scanIncremental({
     files_baselined: filesBaselined,
     raw_records_parsed: parsedRecords.length,
     records_skipped_other_account: recordsSkippedOtherAccount,
+    records_before_baseline: recordsBeforeBaseline,
     aggregated_buckets: aggregated.length,
     aggregated_records: aggregated,
     total_turns: totalTurns,
