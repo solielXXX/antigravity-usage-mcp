@@ -24,8 +24,14 @@ import {
   QuotaSyncService,
   parseBoolEnv,
 } from "./quota-sync.js";
+import {
+  buildCachePatchFromMyUsage,
+  resolveStatusCachePath,
+  snapshotsArrayToOfficialLatest,
+  writeStatusCache,
+} from "./status-cache.js";
 
-export const CLIENT_VERSION = "2.1.0";
+export const CLIENT_VERSION = "2.2.0";
 export const CLIENT_TYPE = "mcp-node";
 export const DEFAULT_ACCOUNT_POLL_INTERVAL = 15;
 
@@ -47,6 +53,11 @@ export function loadReporterConfig(overrides = {}, env = process.env) {
         path.join(os.homedir(), ".antigravity-usage-monitor", "state.json")
     )
   );
+  const statusCacheFile = resolveStatusCachePath({
+    explicitPath: overrides.statusCacheFile ?? null,
+    stateFile,
+    env,
+  });
   const deviceName =
     String(overrides.deviceName ?? env.USAGE_DEVICE_NAME ?? os.hostname()).trim() || os.hostname();
   const timeoutMs = Math.max(2000, Number(overrides.timeoutMs ?? 15000));
@@ -79,6 +90,7 @@ export function loadReporterConfig(overrides = {}, env = process.env) {
     pollInterval,
     accountPollInterval,
     stateFile,
+    statusCacheFile,
     deviceName,
     timeoutMs,
     clientType,
@@ -161,6 +173,15 @@ export class UsageReporterService {
     return this._running;
   }
 
+  _updateStatusCacheSafe(patch) {
+    if (!this.config.statusCacheFile || !patch) return;
+    try {
+      writeStatusCache(this.config.statusCacheFile, patch);
+    } catch {
+      // Never fail reporter/heartbeat on status-cache write errors.
+    }
+  }
+
   getEffectiveBoundEmailHash() {
     if (this._serverBoundEmailHash) return this._serverBoundEmailHash;
     return this.config.localBoundEmailHash || null;
@@ -234,6 +255,11 @@ export class UsageReporterService {
       } catch {
         // Ignore transient state save errors during background account polling.
       }
+      this._updateStatusCacheSafe({
+        account_status: pollRes.account_status,
+        desktop_mode: pollRes.desktop_mode,
+        cli_mode: pollRes.cli_mode,
+      });
     }
 
     if (reportChanges && this.config.apiToken && pollRes.changes.length > 0) {
@@ -431,14 +457,35 @@ export class UsageReporterService {
       );
       this.lastError = null;
 
-      // Trigger official `agy usage --json` quota sync if due (strictly guarded against cross-pool).
-      const quotaPromise = this.quotaSync.syncIfDue({
-        serverUrl: this.config.serverUrl,
-        apiToken: this.config.apiToken,
-        deviceName: this.config.deviceName,
-        boundEmailHash: boundHash,
-        cliMode: pollRes.cli_mode,
+      // Update lightweight status-cache for CLI statusLine (zero sensitive data).
+      this._updateStatusCacheSafe({
+        seat_code:
+          typeof serverResponse?.seat_code === "string" && serverResponse.seat_code.trim()
+            ? serverResponse.seat_code.trim()
+            : undefined,
+        account_status: pollRes.account_status,
+        desktop_mode: pollRes.desktop_mode,
+        cli_mode: pollRes.cli_mode,
       });
+
+      // Trigger official `agy usage --json` quota sync if due (strictly guarded against cross-pool).
+      const quotaPromise = this.quotaSync
+        .syncIfDue({
+          serverUrl: this.config.serverUrl,
+          apiToken: this.config.apiToken,
+          deviceName: this.config.deviceName,
+          boundEmailHash: boundHash,
+          cliMode: pollRes.cli_mode,
+        })
+        .then((res) => {
+          if (res?.synced && Array.isArray(res.snapshots) && res.snapshots.length > 0) {
+            const officialPatch = snapshotsArrayToOfficialLatest(res.snapshots);
+            if (officialPatch) {
+              this._updateStatusCacheSafe({ official_latest: officialPatch });
+            }
+          }
+          return res;
+        });
       let quotaSyncRes;
       if (waitForQuotaSync) {
         quotaSyncRes = await quotaPromise;
@@ -519,6 +566,8 @@ export class UsageReporterService {
       records_skipped_total: this.totalRecordsSkippedOtherAccount,
     };
 
+    this._updateStatusCacheSafe(buildCachePatchFromMyUsage(data, localMeta));
+
     return { data, syncNote, localMeta };
   }
 
@@ -533,6 +582,7 @@ export class UsageReporterService {
       log_dirs: this.config.logDirs,
       existing_log_dirs: existingDirs,
       state_file: this.config.stateFile,
+      status_cache_file: this.config.statusCacheFile,
       device_name: this.config.deviceName,
       poll_interval_seconds: this.config.pollInterval,
       account_poll_interval_seconds: this.config.accountPollInterval,
@@ -679,4 +729,122 @@ export function formatMyUsageChineseReport(data, syncNote = null, localMeta = nu
     "（透明承诺：仅统计模型名与 Token 数字，切号过滤仅在本地做 SHA-256 哈希比对，绝不上传其他私人邮箱、对话正文、思考过程或任何凭证。）"
   );
   return lines.join("\n");
+}
+
+function normalizeWindowStruct(win, defaultLabel) {
+  const w = win || {};
+  const models = Array.isArray(w.my_models)
+    ? w.my_models.map((md) => ({
+        model: String(md.model || "unknown"),
+        pool: md.pool === "third_party" ? "third_party" : "gemini",
+        equivalent_points: Number(md.equivalent_points || 0),
+        turns: Number(md.turns || 0),
+      }))
+    : [];
+  return {
+    label: String(w.label || defaultLabel),
+    my_equivalent_points: Number(w.my_equivalent_points || 0),
+    share_pct: Number(w.share_pct || 0),
+    my_turns: Number(w.my_turns || 0),
+    my_input_tokens: Number(w.my_input_tokens || 0),
+    my_output_tokens: Number(w.my_output_tokens || 0),
+    my_thinking_tokens: Number(w.my_thinking_tokens || 0),
+    my_cache_read_tokens: Number(w.my_cache_read_tokens || 0),
+    my_models: models,
+    group_total_equivalent_points: Number(w.group_total_equivalent_points || 0),
+    group_budget_points: w.group_budget_points != null ? Number(w.group_budget_points) : null,
+    group_budget_used_pct: w.group_budget_used_pct != null ? Number(w.group_budget_used_pct) : null,
+    overage: Boolean(w.overage),
+  };
+}
+
+/**
+ * Build strictly sanitized `structuredContent` consumed by the Antigravity 2.0 MCP App UI.
+ */
+export function buildDashboardStructuredContent(data, syncNote = null, localMeta = null, collectorStatus = null) {
+  const m = data?.member || {};
+  const g = data?.group || {};
+  const over = data?.overage || {};
+  const official = data?.pool_snapshots?.official_latest || {};
+  const fallbackLatest = data?.pool_snapshots?.latest || data?.latest_pool_snapshots || {};
+
+  const seats = Array.isArray(data?.group_seats)
+    ? data.group_seats.map((s) => ({
+        seat_code: String(s.seat_code || ""),
+        is_me: Boolean(s.is_me),
+        online: Boolean(s.online),
+        points_5h: Number(s.points_5h || 0),
+        share_pct_5h: Number(s.share_pct_5h || 0),
+        points_7d: Number(s.points_7d || 0),
+        share_pct_7d: Number(s.share_pct_7d || 0),
+        account_status: String(s.account_status || "unknown"),
+      }))
+    : [];
+
+  return {
+    version: CLIENT_VERSION,
+    fetched_at: data?.generated_at || utcNowIso(),
+    sync_note: syncNote || null,
+    member: {
+      seat_code: String(m.seat_code || "本车位"),
+      status: String(m.status || "active"),
+      expires_at: m.expires_at || null,
+      account_filter_enabled: Boolean(localMeta?.account_filter_enabled ?? m.account_filter_enabled),
+      max_points_5h: m.max_points_5h != null ? Number(m.max_points_5h) : null,
+      max_points_7d: m.max_points_7d != null ? Number(m.max_points_7d) : null,
+    },
+    group: {
+      name: String(g.name || "家庭组"),
+      plan_tier: String(g.plan_tier || "ultra_20x"),
+      seat_limit: Number(g.seat_limit || 0),
+      active_member_count: Number(g.active_member_count || 0),
+      budget_points_5h: g.budget_points_5h != null ? Number(g.budget_points_5h) : null,
+      budget_points_7d: g.budget_points_7d != null ? Number(g.budget_points_7d) : null,
+      overage_share_pct: g.overage_share_pct != null ? Number(g.overage_share_pct) : null,
+      share_path: g.share_path || null,
+      share_url: g.share_url || null,
+    },
+    overage: {
+      is_overage: Boolean(over.is_overage),
+      reasons: Array.isArray(over.reasons) ? over.reasons.map(String) : [],
+    },
+    windows: {
+      rolling_5h: normalizeWindowStruct(data?.windows?.rolling_5h, "近 5 小时"),
+      today: normalizeWindowStruct(data?.windows?.today, "今日"),
+      rolling_7d: normalizeWindowStruct(data?.windows?.rolling_7d, "近 7 天"),
+    },
+    group_seats: seats,
+    official_pools: {
+      gemini: {
+        "5h": official?.gemini?.["5h"] || null,
+        weekly: official?.gemini?.weekly || null,
+      },
+      third_party: {
+        "5h": official?.third_party?.["5h"] || null,
+        weekly: official?.third_party?.weekly || null,
+      },
+      fallback_latest: {
+        gemini: fallbackLatest?.gemini || null,
+        third_party: fallbackLatest?.third_party || null,
+      },
+    },
+    account: {
+      filter_enabled: Boolean(localMeta?.account_filter_enabled ?? m.account_filter_enabled),
+      account_status: String(localMeta?.account_status || "unknown"),
+      desktop_mode: String(localMeta?.account_modes?.desktop || "unknown"),
+      cli_mode: String(localMeta?.account_modes?.cli || "unknown"),
+      records_skipped_this_run: Number(localMeta?.records_skipped_this_run || 0),
+      records_skipped_total: Number(localMeta?.records_skipped_total || 0),
+    },
+    collector: {
+      running: Boolean(collectorStatus?.running),
+      client_version: CLIENT_VERSION,
+      last_report_at: collectorStatus?.last_report_at || null,
+      error_count: Number(collectorStatus?.error_count || 0),
+      last_error: collectorStatus?.last_error || null,
+      poll_interval_seconds: Number(collectorStatus?.poll_interval_seconds || 300),
+      official_quota_sync_status: collectorStatus?.official_quota_sync?.last_status || "never",
+      official_quota_last_sync_at: collectorStatus?.official_quota_sync?.last_sync_at || null,
+    },
+  };
 }

@@ -1,9 +1,20 @@
 /**
- * Interactive-free one-command installer & uninstaller for Antigravity MCP config.
+ * Interactive-free one-command installer & uninstaller for Antigravity Usage Monitor (V2.2).
  *
- * Writes or removes `mcpServers["antigravity-usage-monitor"]` in
- * `~/.gemini/config/mcp_config.json` (cross-platform: macOS / Windows / Linux),
- * always backing up any existing config file and preserving all other MCP entries.
+ * Default V2.2 `setup` flow (cross-platform: macOS / Windows / Linux):
+ *   1. Installs official Antigravity 2.0 plugin directory:
+ *      `~/.gemini/config/plugins/antigravity-usage-monitor/`
+ *      containing `plugin.json`, `assets/logo.svg`, and `mcp_config.json`.
+ *   2. Deduplicates legacy `~/.gemini/config/mcp_config.json` entry if present
+ *      (backs up first, removes only `antigravity-usage-monitor`, keeps all other MCPs).
+ *   3. Configures Antigravity CLI native bottom `statusLine` in
+ *      `~/.gemini/antigravity-cli/settings.json` (backs up first, respects existing custom
+ *      statusLine unless `--force-statusline` is set, skippable via `--no-statusline`).
+ *   4. Verifies connectivity via `GET /api/my-usage` and seeds
+ *      `~/.antigravity-usage-monitor/status-cache.json` so CLI statusLine works immediately.
+ *
+ * Backward-compatible legacy mode (`--legacy-mcp-only` or explicit `--config-path <path>`):
+ *   Writes only the single `mcp_config.json` file (preserving all other MCP entries).
  */
 
 import crypto from "node:crypto";
@@ -11,18 +22,39 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { CLIENT_VERSION } from "./reporter.js";
 import { expandHome } from "./scanner.js";
+import {
+  buildCachePatchFromMyUsage,
+  getDefaultStatusCachePath,
+  writeStatusCache,
+} from "./status-cache.js";
 
 export const MCP_SERVER_KEY = "antigravity-usage-monitor";
+// Keep plugin-scoped server key concise ("u") so Antigravity's `mcp_<plugin>_<server>_`
+// prefix stays within 32 chars (leaving 32 chars for tool names) and passes `agy plugin validate --strict` with 0 warnings.
+export const PLUGIN_MCP_SERVER_KEY = "u";
+export const PLUGIN_NAME = "antigravity-usage-monitor";
+export const PLUGIN_DISPLAY_NAME = "Usage Monitor";
+export const PLUGIN_SCHEMA_URL = "https://antigravity.google/schemas/v1/plugin.json";
 export const DEFAULT_GITHUB_REPO = "solielXXX/antigravity-usage-mcp";
 export const DEFAULT_GITHUB_SPEC = `github:${DEFAULT_GITHUB_REPO}`;
 export const DEFAULT_POLL_INTERVAL = 300;
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 export const DEFAULT_BIN_SCRIPT_PATH = path.resolve(__dirname, "..", "bin", "antigravity-usage-mcp.js");
+export const DEFAULT_LOGO_ASSET_PATH = path.resolve(__dirname, "..", "assets", "logo.svg");
 
 export function getDefaultMcpConfigPath(homeDir = os.homedir()) {
   return path.join(homeDir, ".gemini", "config", "mcp_config.json");
+}
+
+export function getDefaultPluginDir(homeDir = os.homedir()) {
+  return path.join(homeDir, ".gemini", "config", "plugins", PLUGIN_NAME);
+}
+
+export function getDefaultCliSettingsPath(homeDir = os.homedir()) {
+  return path.join(homeDir, ".gemini", "antigravity-cli", "settings.json");
 }
 
 /**
@@ -143,10 +175,60 @@ export function buildMcpServerEntry({
     requestedMode,
     autoSwitchedToNpx,
     resolvedBinScriptPath: resolvedPath,
+    execPath,
+    githubSpec,
     serverUrl: normalizedServerUrl,
     token: normalizedToken,
     interval: normalizedInterval,
   };
+}
+
+export function buildPluginManifest({
+  version = CLIENT_VERSION,
+  repository = `https://github.com/${DEFAULT_GITHUB_REPO}`,
+} = {}) {
+  return {
+    $schema: PLUGIN_SCHEMA_URL,
+    name: PLUGIN_NAME,
+    displayName: PLUGIN_DISPLAY_NAME,
+    version,
+    description:
+      "Transparent Antigravity quota dashboard (sidebar & full-page), dual-surface carpool account filter, and official pool monitor.",
+    logo: "assets/logo.svg",
+    suggestedPrompts: [
+      "打开额度监控常驻面板，查看本车官方池子水位和我的占比",
+      "帮我查一下近 5 小时、今日和近 7 天的额度消耗",
+      "检查本地采集器运行状态和双端账号过滤模式",
+    ],
+    license: "MIT",
+    repository,
+  };
+}
+
+function quoteCommandArg(arg) {
+  const s = String(arg || "").replace(/"/g, '\\"');
+  return `"${s}"`;
+}
+
+export function buildStatusLineCommand({
+  effectiveMode = "local",
+  execPath = process.execPath,
+  resolvedBinScriptPath = DEFAULT_BIN_SCRIPT_PATH,
+  githubSpec = DEFAULT_GITHUB_SPEC,
+} = {}) {
+  if (effectiveMode === "npx") {
+    return `npx -y ${githubSpec} statusline`;
+  }
+  return `${quoteCommandArg(execPath)} ${quoteCommandArg(resolvedBinScriptPath)} statusline`;
+}
+
+export function isOwnedStatusLineCommand(command) {
+  if (typeof command !== "string") return false;
+  const lower = command.toLowerCase();
+  return (
+    (lower.includes("antigravity-usage-mcp") || lower.includes("antigravity-usage-monitor")) &&
+    lower.includes("statusline")
+  );
 }
 
 export function formatBackupTimestamp(now = new Date()) {
@@ -198,6 +280,150 @@ function writeJsonAtomically(filePath, obj) {
     }
     throw err;
   }
+}
+
+function removeEntryFromMcpConfigFile(targetConfigPath, now = new Date()) {
+  if (!fs.existsSync(targetConfigPath)) {
+    return {
+      ok: true,
+      removed: false,
+      reason: "file_not_found",
+      configPath: targetConfigPath,
+      backupPath: null,
+      remainingServers: [],
+    };
+  }
+
+  const existingConfig = readJsonConfigObject(targetConfigPath);
+  if (
+    !existingConfig.mcpServers ||
+    typeof existingConfig.mcpServers !== "object" ||
+    Array.isArray(existingConfig.mcpServers) ||
+    !Object.prototype.hasOwnProperty.call(existingConfig.mcpServers, MCP_SERVER_KEY)
+  ) {
+    const remaining =
+      existingConfig.mcpServers &&
+      typeof existingConfig.mcpServers === "object" &&
+      !Array.isArray(existingConfig.mcpServers)
+        ? Object.keys(existingConfig.mcpServers)
+        : [];
+    return {
+      ok: true,
+      removed: false,
+      reason: "entry_not_found",
+      configPath: targetConfigPath,
+      backupPath: null,
+      remainingServers: remaining,
+    };
+  }
+
+  const backupPath = backupFileIfExists(targetConfigPath, now);
+  const nextServers = { ...existingConfig.mcpServers };
+  delete nextServers[MCP_SERVER_KEY];
+
+  const updatedConfig = {
+    ...existingConfig,
+    mcpServers: nextServers,
+  };
+  writeJsonAtomically(targetConfigPath, updatedConfig);
+
+  return {
+    ok: true,
+    removed: true,
+    reason: "removed",
+    configPath: targetConfigPath,
+    backupPath,
+    remainingServers: Object.keys(nextServers),
+  };
+}
+
+function configureCliStatusLine({
+  cliSettingsPath,
+  command,
+  forceStatusLine = false,
+  now = new Date(),
+}) {
+  const existedBefore = fs.existsSync(cliSettingsPath);
+  let existing = {};
+  if (existedBefore) {
+    existing = readJsonConfigObject(cliSettingsPath);
+  }
+
+  const prevStatusLine = existing.statusLine;
+  const hasExistingCustom =
+    prevStatusLine &&
+    typeof prevStatusLine === "object" &&
+    !Array.isArray(prevStatusLine) &&
+    typeof prevStatusLine.command === "string" &&
+    prevStatusLine.command.trim() !== "" &&
+    !isOwnedStatusLineCommand(prevStatusLine.command);
+
+  if (hasExistingCustom && !forceStatusLine) {
+    return {
+      configured: false,
+      skipped: true,
+      reason: "existing_custom_statusline",
+      settingsPath: cliSettingsPath,
+      backupPath: null,
+      existingCommand: prevStatusLine.command,
+      command,
+    };
+  }
+
+  const backupPath = existedBefore ? backupFileIfExists(cliSettingsPath, now) : null;
+  const updated = {
+    ...existing,
+    statusLine: {
+      type: "command",
+      command,
+      stack_with_default: true,
+      enabled: true,
+    },
+  };
+  writeJsonAtomically(cliSettingsPath, updated);
+
+  return {
+    configured: true,
+    skipped: false,
+    reason: hasExistingCustom ? "overwritten_with_force" : existedBefore ? "updated" : "created",
+    settingsPath: cliSettingsPath,
+    backupPath,
+    command,
+  };
+}
+
+function removeCliStatusLine({ cliSettingsPath, now = new Date() }) {
+  if (!fs.existsSync(cliSettingsPath)) {
+    return {
+      removed: false,
+      reason: "file_not_found",
+      settingsPath: cliSettingsPath,
+      backupPath: null,
+    };
+  }
+
+  const existing = readJsonConfigObject(cliSettingsPath);
+  const cur = existing.statusLine;
+  if (!cur || typeof cur !== "object" || Array.isArray(cur) || !isOwnedStatusLineCommand(cur.command)) {
+    return {
+      removed: false,
+      reason: cur ? "not_owned" : "not_configured",
+      settingsPath: cliSettingsPath,
+      backupPath: null,
+    };
+  }
+
+  const backupPath = backupFileIfExists(cliSettingsPath, now);
+  const updated = { ...existing };
+  delete updated.statusLine;
+  writeJsonAtomically(cliSettingsPath, updated);
+
+  return {
+    removed: true,
+    reason: "removed",
+    settingsPath: cliSettingsPath,
+    backupPath,
+  };
 }
 
 export async function verifyUsageConnection({
@@ -260,10 +486,18 @@ export async function setupMcpConfig({
   token,
   interval = DEFAULT_POLL_INTERVAL,
   configPath,
+  pluginDir,
+  cliSettingsPath,
+  statusCacheFile,
+  homeDir = os.homedir(),
+  legacyMcpOnly = false,
+  noStatusLine = false,
+  forceStatusLine = false,
   mode = "local",
   skipVerify = false,
   execPath = process.execPath,
   binScriptPath = DEFAULT_BIN_SCRIPT_PATH,
+  logoAssetPath = DEFAULT_LOGO_ASSET_PATH,
   githubSpec = DEFAULT_GITHUB_SPEC,
   timeoutMs = 15000,
   fetchImpl = globalThis.fetch,
@@ -279,35 +513,176 @@ export async function setupMcpConfig({
     githubSpec,
   });
 
-  const targetConfigPath = path.resolve(expandHome(configPath || getDefaultMcpConfigPath()));
-  const existedBefore = fs.existsSync(targetConfigPath);
+  // Preserve backward compatibility: explicit `configPath` (without `pluginDir`) or `legacyMcpOnly`
+  // writes only that single mcp_config.json without touching plugin dir or CLI settings.
+  const useLegacyOnly = Boolean(legacyMcpOnly || (configPath && !pluginDir));
 
-  let existingConfig = {};
-  if (existedBefore) {
-    existingConfig = readJsonConfigObject(targetConfigPath);
-    if (
-      existingConfig.mcpServers !== undefined &&
-      (existingConfig.mcpServers === null ||
-        typeof existingConfig.mcpServers !== "object" ||
-        Array.isArray(existingConfig.mcpServers))
-    ) {
-      throw new Error(`配置文件中的 mcpServers 字段不是 JSON 对象（${targetConfigPath}）`);
+  if (useLegacyOnly) {
+    const targetConfigPath = path.resolve(expandHome(configPath || getDefaultMcpConfigPath(homeDir)));
+    const existedBefore = fs.existsSync(targetConfigPath);
+
+    let existingConfig = {};
+    if (existedBefore) {
+      existingConfig = readJsonConfigObject(targetConfigPath);
+      if (
+        existingConfig.mcpServers !== undefined &&
+        (existingConfig.mcpServers === null ||
+          typeof existingConfig.mcpServers !== "object" ||
+          Array.isArray(existingConfig.mcpServers))
+      ) {
+        throw new Error(`配置文件中的 mcpServers 字段不是 JSON 对象（${targetConfigPath}）`);
+      }
     }
+
+    const backupPath = existedBefore ? backupFileIfExists(targetConfigPath, now) : null;
+
+    const updatedConfig = {
+      ...existingConfig,
+      mcpServers: {
+        ...(existingConfig.mcpServers || {}),
+        [MCP_SERVER_KEY]: built.entry,
+      },
+    };
+
+    writeJsonAtomically(targetConfigPath, updatedConfig);
+
+    let verification = null;
+    let statusCacheSeeded = false;
+    if (!skipVerify) {
+      verification = await verifyUsageConnection({
+        serverUrl: built.serverUrl,
+        token: built.token,
+        timeoutMs,
+        fetchImpl,
+      });
+      if (verification?.ok && statusCacheFile) {
+        try {
+          writeStatusCache(
+            path.resolve(expandHome(statusCacheFile)),
+            buildCachePatchFromMyUsage(verification.data),
+            now
+          );
+          statusCacheSeeded = true;
+        } catch {
+          // ignore cache seed error
+        }
+      }
+    }
+
+    return {
+      ok: true,
+      installMode: "legacy_mcp_only",
+      configPath: targetConfigPath,
+      backupPath,
+      created: !existedBefore,
+      mode: built.effectiveMode,
+      requestedMode: built.requestedMode,
+      autoSwitchedToNpx: built.autoSwitchedToNpx,
+      serverKey: MCP_SERVER_KEY,
+      serverUrl: built.serverUrl,
+      interval: built.interval,
+      entry: built.entry,
+      skipVerify: Boolean(skipVerify),
+      verification,
+      statusCacheSeeded,
+    };
   }
 
-  const backupPath = existedBefore ? backupFileIfExists(targetConfigPath, now) : null;
+  // V2.2 Full Native Install: Official Antigravity Plugin + Legacy Dedup + CLI statusLine + Status Cache
+  const targetPluginDir = path.resolve(expandHome(pluginDir || getDefaultPluginDir(homeDir)));
+  const pluginManifestPath = path.join(targetPluginDir, "plugin.json");
+  const pluginMcpConfigPath = path.join(targetPluginDir, "mcp_config.json");
+  const pluginLogoTargetPath = path.join(targetPluginDir, "assets", "logo.svg");
 
-  const updatedConfig = {
-    ...existingConfig,
+  const pluginExistedBefore = fs.existsSync(pluginMcpConfigPath);
+  const backupPath = pluginExistedBefore ? backupFileIfExists(pluginMcpConfigPath, now) : null;
+
+  fs.mkdirSync(path.join(targetPluginDir, "assets"), { recursive: true });
+
+  // 1. Write plugin.json
+  const manifest = buildPluginManifest({
+    version: CLIENT_VERSION,
+    repository: `https://github.com/${DEFAULT_GITHUB_REPO}`,
+  });
+  writeJsonAtomically(pluginManifestPath, manifest);
+
+  // 2. Copy assets/logo.svg
+  if (logoAssetPath && fs.existsSync(logoAssetPath)) {
+    fs.copyFileSync(logoAssetPath, pluginLogoTargetPath);
+  }
+
+  // 3. Write plugin root mcp_config.json (preserve any extra servers inside plugin if present)
+  let existingPluginMcp = {};
+  if (pluginExistedBefore) {
+    existingPluginMcp = readJsonConfigObject(pluginMcpConfigPath);
+  }
+  const pluginMcpEntry = {
+    command: built.entry.command,
+    args: built.entry.args,
+    env: built.entry.env,
+  };
+  const updatedPluginMcp = {
+    ...existingPluginMcp,
     mcpServers: {
-      ...(existingConfig.mcpServers || {}),
-      [MCP_SERVER_KEY]: built.entry,
+      ...(existingPluginMcp.mcpServers &&
+      typeof existingPluginMcp.mcpServers === "object" &&
+      !Array.isArray(existingPluginMcp.mcpServers)
+        ? existingPluginMcp.mcpServers
+        : {}),
+      [PLUGIN_MCP_SERVER_KEY]: pluginMcpEntry,
     },
   };
+  // Clean up any redundant old long server key inside the plugin's own mcp_config.json
+  if (
+    PLUGIN_MCP_SERVER_KEY !== MCP_SERVER_KEY &&
+    Object.prototype.hasOwnProperty.call(updatedPluginMcp.mcpServers, MCP_SERVER_KEY)
+  ) {
+    delete updatedPluginMcp.mcpServers[MCP_SERVER_KEY];
+  }
+  writeJsonAtomically(pluginMcpConfigPath, updatedPluginMcp);
 
-  writeJsonAtomically(targetConfigPath, updatedConfig);
+  // 4. Deduplicate legacy ~/.gemini/config/mcp_config.json if it has an old antigravity-usage-monitor entry
+  const legacyConfigPath = path.resolve(expandHome(configPath || getDefaultMcpConfigPath(homeDir)));
+  let legacyDedup = { removed: false, reason: "file_not_found", configPath: legacyConfigPath, backupPath: null };
+  if (legacyConfigPath !== pluginMcpConfigPath) {
+    legacyDedup = removeEntryFromMcpConfigFile(legacyConfigPath, now);
+  }
 
+  // 5. Configure Antigravity CLI native bottom statusLine
+  const targetCliSettingsPath = path.resolve(
+    expandHome(cliSettingsPath || getDefaultCliSettingsPath(homeDir))
+  );
+  const statusLineCmd = buildStatusLineCommand({
+    effectiveMode: built.effectiveMode,
+    execPath: built.execPath,
+    resolvedBinScriptPath: built.resolvedBinScriptPath,
+    githubSpec: built.githubSpec,
+  });
+  let statusLineResult;
+  if (noStatusLine) {
+    statusLineResult = {
+      configured: false,
+      skipped: true,
+      reason: "disabled_by_flag",
+      settingsPath: targetCliSettingsPath,
+      backupPath: null,
+      command: statusLineCmd,
+    };
+  } else {
+    statusLineResult = configureCliStatusLine({
+      cliSettingsPath: targetCliSettingsPath,
+      command: statusLineCmd,
+      forceStatusLine,
+      now,
+    });
+  }
+
+  // 6. Verify connectivity & seed status-cache.json immediately on success
+  const targetStatusCachePath = path.resolve(
+    expandHome(statusCacheFile || getDefaultStatusCachePath(homeDir))
+  );
   let verification = null;
+  let statusCacheSeeded = false;
   if (!skipVerify) {
     verification = await verifyUsageConnection({
       serverUrl: built.serverUrl,
@@ -315,86 +690,123 @@ export async function setupMcpConfig({
       timeoutMs,
       fetchImpl,
     });
+    if (verification?.ok) {
+      try {
+        writeStatusCache(
+          targetStatusCachePath,
+          buildCachePatchFromMyUsage(verification.data),
+          now
+        );
+        statusCacheSeeded = true;
+      } catch {
+        // Non-fatal: CLI statusline will populate on next MCP sync
+      }
+    }
   }
 
   return {
     ok: true,
-    configPath: targetConfigPath,
+    installMode: "plugin",
+    pluginDir: targetPluginDir,
+    pluginManifestPath,
+    configPath: pluginMcpConfigPath,
+    logoPath: pluginLogoTargetPath,
     backupPath,
-    created: !existedBefore,
+    created: !pluginExistedBefore,
+    legacyDedup,
+    statusLine: statusLineResult,
+    statusCachePath: targetStatusCachePath,
+    statusCacheSeeded,
     mode: built.effectiveMode,
     requestedMode: built.requestedMode,
     autoSwitchedToNpx: built.autoSwitchedToNpx,
-    serverKey: MCP_SERVER_KEY,
+    serverKey: PLUGIN_MCP_SERVER_KEY,
     serverUrl: built.serverUrl,
     interval: built.interval,
-    entry: built.entry,
+    entry: pluginMcpEntry,
     skipVerify: Boolean(skipVerify),
     verification,
   };
 }
 
-export function uninstallMcpConfig({ configPath, now = new Date() } = {}) {
-  const targetConfigPath = path.resolve(expandHome(configPath || getDefaultMcpConfigPath()));
-  if (!fs.existsSync(targetConfigPath)) {
-    return {
-      ok: true,
-      removed: false,
-      reason: "file_not_found",
-      configPath: targetConfigPath,
-      backupPath: null,
-      remainingServers: [],
-    };
+export function uninstallMcpConfig({
+  configPath,
+  pluginDir,
+  cliSettingsPath,
+  homeDir = os.homedir(),
+  now = new Date(),
+} = {}) {
+  // Backward-compatible single-file mode when explicit configPath is passed without pluginDir/cliSettingsPath
+  if (configPath && !pluginDir && !cliSettingsPath) {
+    const targetConfigPath = path.resolve(expandHome(configPath));
+    return removeEntryFromMcpConfigFile(targetConfigPath, now);
   }
 
-  const existingConfig = readJsonConfigObject(targetConfigPath);
-  if (
-    !existingConfig.mcpServers ||
-    typeof existingConfig.mcpServers !== "object" ||
-    Array.isArray(existingConfig.mcpServers) ||
-    !Object.prototype.hasOwnProperty.call(existingConfig.mcpServers, MCP_SERVER_KEY)
-  ) {
-    const remaining =
-      existingConfig.mcpServers &&
-      typeof existingConfig.mcpServers === "object" &&
-      !Array.isArray(existingConfig.mcpServers)
-        ? Object.keys(existingConfig.mcpServers)
-        : [];
-    return {
-      ok: true,
-      removed: false,
-      reason: "entry_not_found",
-      configPath: targetConfigPath,
-      backupPath: null,
-      remainingServers: remaining,
-    };
+  const targetPluginDir = path.resolve(expandHome(pluginDir || getDefaultPluginDir(homeDir)));
+  const targetLegacyConfigPath = path.resolve(
+    expandHome(configPath || getDefaultMcpConfigPath(homeDir))
+  );
+  const targetCliSettingsPath = path.resolve(
+    expandHome(cliSettingsPath || getDefaultCliSettingsPath(homeDir))
+  );
+
+  let pluginRemoved = false;
+  if (fs.existsSync(targetPluginDir)) {
+    fs.rmSync(targetPluginDir, { recursive: true, force: true });
+    pluginRemoved = true;
   }
 
-  const backupPath = backupFileIfExists(targetConfigPath, now);
-  const nextServers = { ...existingConfig.mcpServers };
-  delete nextServers[MCP_SERVER_KEY];
+  const legacyResult = removeEntryFromMcpConfigFile(targetLegacyConfigPath, now);
+  const statusLineResult = removeCliStatusLine({
+    cliSettingsPath: targetCliSettingsPath,
+    now,
+  });
 
-  const updatedConfig = {
-    ...existingConfig,
-    mcpServers: nextServers,
-  };
-  writeJsonAtomically(targetConfigPath, updatedConfig);
+  const anythingRemoved = Boolean(pluginRemoved || legacyResult.removed || statusLineResult.removed);
 
   return {
     ok: true,
-    removed: true,
-    reason: "removed",
-    configPath: targetConfigPath,
-    backupPath,
-    remainingServers: Object.keys(nextServers),
+    removed: anythingRemoved,
+    reason: anythingRemoved ? "removed" : legacyResult.reason,
+    pluginDir: targetPluginDir,
+    pluginRemoved,
+    configPath: targetLegacyConfigPath,
+    backupPath: legacyResult.backupPath,
+    legacyRemoved: legacyResult.removed,
+    remainingServers: legacyResult.remainingServers,
+    statusLine: statusLineResult,
   };
 }
 
 export function formatSetupOutput(result) {
   const lines = [];
-  lines.push("=== Antigravity 透明额度监控 MCP 配置已写入 ===");
-  lines.push(`配置文件路径：${result.configPath}`);
-  lines.push(`旧配置备份：${result.backupPath ? result.backupPath : "无（首次创建）"}`);
+  if (result.installMode === "plugin") {
+    lines.push("=== Antigravity 2.0 透明额度监控插件与 CLI 状态栏已安装 ===");
+    lines.push(`插件安装目录：${result.pluginDir}`);
+    lines.push(`插件 MCP 配置：${result.configPath}`);
+    lines.push(`旧配置备份：${result.backupPath ? result.backupPath : "无（首次安装）"}`);
+    if (result.legacyDedup?.removed) {
+      lines.push(
+        `防重复启动：已自动备份并移除旧版 ~/.gemini/config/mcp_config.json 中的重复条目（备份：${result.legacyDedup.backupPath}）`
+      );
+    }
+    if (result.statusLine?.configured) {
+      lines.push(`CLI 底部状态栏：✓ 已写入 ${result.statusLine.settingsPath}`);
+      if (result.statusLine.backupPath) {
+        lines.push(`CLI 配置备份：${result.statusLine.backupPath}`);
+      }
+    } else if (result.statusLine?.reason === "existing_custom_statusline") {
+      lines.push(
+        `CLI 底部状态栏：已保留你原有的自定义 statusLine（${result.statusLine.existingCommand}）；如需替换请追加 --force-statusline`
+      );
+    } else if (result.statusLine?.reason === "disabled_by_flag") {
+      lines.push("CLI 底部状态栏：已跳过（--no-statusline）");
+    }
+  } else {
+    lines.push("=== Antigravity 透明额度监控 MCP 配置已写入 ===");
+    lines.push(`配置文件路径：${result.configPath}`);
+    lines.push(`旧配置备份：${result.backupPath ? result.backupPath : "无（首次创建）"}`);
+  }
 
   if (result.autoSwitchedToNpx) {
     lines.push(
@@ -435,6 +847,9 @@ export function formatSetupOutput(result) {
     lines.push(
       `当前状态：${over.is_overage ? `⚠ 触发超额提醒（${(over.reasons || []).join("；")}）` : "✓ 用量均衡正常"}`
     );
+    if (result.statusCacheSeeded) {
+      lines.push(`CLI 状态缓存：✓ 已预热（${result.statusCachePath}），打开 agy CLI 即刻生效`);
+    }
     if (g.share_url || g.share_path) {
       lines.push(`本车脱敏公开看板：${g.share_url || g.share_path}`);
     }
@@ -444,15 +859,42 @@ export function formatSetupOutput(result) {
   }
 
   lines.push("");
-  lines.push(
-    "下一步：请重启 Antigravity（IDE / 桌面端 / CLI），在对话中说一句「帮我查一下我的额度（调用 my_usage）」即可随时查看自己和全车消耗。"
-  );
+  if (result.installMode === "plugin") {
+    lines.push(
+      "下一步：重启 Antigravity 2.0 后，点击右侧栏「+」或左侧栏「Plugins -> Usage Monitor」即可打开常驻「额度监控」面板；使用 agy CLI 时底部会自动常驻显示状态栏；也可以在对话里直接问「帮我查一下我的额度」（调用 my_usage）。"
+    );
+  } else {
+    lines.push(
+      "下一步：请重启 Antigravity（IDE / 桌面端 / CLI），在对话中说一句「帮我查一下我的额度（调用 my_usage）」即可随时查看自己和全车消耗。"
+    );
+  }
   lines.push("（隐私承诺：仅采集本地 JSONL 中的模型名与 Token 数字，绝不读取或上传任何对话正文、思考过程或账号凭证。）");
   return lines.join("\n");
 }
 
 export function formatUninstallOutput(result) {
   const lines = [];
+  if (result.pluginDir) {
+    if (result.removed) {
+      lines.push("=== 已安全卸载 Antigravity 透明额度监控插件与相关配置 ===");
+      if (result.pluginRemoved) {
+        lines.push(`已移除插件目录：${result.pluginDir}`);
+      }
+      if (result.legacyRemoved) {
+        lines.push(`已清理旧 MCP 配置：${result.configPath}（备份：${result.backupPath}，保留其他 MCP：${result.remainingServers.length} 个）`);
+      }
+      if (result.statusLine?.removed) {
+        lines.push(`已移除 CLI 底部状态栏：${result.statusLine.settingsPath}（备份：${result.statusLine.backupPath}）`);
+      } else if (result.statusLine?.reason === "not_owned") {
+        lines.push(`CLI 底部状态栏属于其他自定义脚本，已完整保留：${result.statusLine.settingsPath}`);
+      }
+      lines.push("请重启 Antigravity（桌面端 / IDE / CLI）使变更生效。");
+    } else {
+      lines.push("未检测到已安装的插件目录、旧版 MCP 条目或本插件的 CLI 状态栏配置，未作任何修改。");
+    }
+    return lines.join("\n");
+  }
+
   if (result.removed) {
     lines.push("=== 已从 Antigravity MCP 配置中卸载 antigravity-usage-monitor ===");
     lines.push(`配置文件路径：${result.configPath}`);

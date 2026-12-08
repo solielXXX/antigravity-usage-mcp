@@ -7,6 +7,7 @@ import path from "node:path";
 import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { hashEmail } from "../src/account-tracker.js";
+import { loadDashboardHtml } from "../src/mcp-server.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const BIN_PATH = path.resolve(__dirname, "..", "bin", "antigravity-usage-mcp.js");
@@ -160,6 +161,28 @@ function startMockBackend({ boundEmailHash = null } = {}) {
               },
             },
             overage: { is_overage: false, reasons: [] },
+            group_seats: [
+              {
+                seat_code: "车位1",
+                is_me: true,
+                online: true,
+                points_5h: 210.5,
+                share_pct_5h: 22.5,
+                points_7d: 1120.0,
+                share_pct_7d: 24.0,
+                account_status: "matched",
+              },
+              {
+                seat_code: "车位2",
+                is_me: false,
+                online: true,
+                points_5h: 725.0,
+                share_pct_5h: 77.5,
+                points_7d: 3546.7,
+                share_pct_7d: 76.0,
+                account_status: "matched",
+              },
+            ],
             latest_pool_snapshots: {
               gemini: { remaining_pct: 72.0 },
               third_party: { remaining_pct: 88.0 },
@@ -266,7 +289,7 @@ function createJsonRpcClient(child) {
   };
 }
 
-test("MCP stdio V2.1 initialize, tools/list, usage_reporter_status, usage_report_now, and my_usage", async () => {
+test("MCP stdio V2.2 initialize, resources, MCP Apps tools, status-cache, and my_usage", async () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "agm-mcp-stdio-"));
   const desktopBrain = path.join(tmpDir, ".gemini", "antigravity", "brain");
   const logsDir = path.join(desktopBrain, "conv-mcp", ".system_generated", "logs");
@@ -340,15 +363,65 @@ test("MCP stdio V2.1 initialize, tools/list, usage_reporter_status, usage_report
     });
     assert.ok(initRes.result);
     assert.equal(initRes.result.serverInfo.name, "antigravity-usage-monitor");
-    assert.equal(initRes.result.serverInfo.version, "2.1.0");
+    assert.equal(initRes.result.serverInfo.version, "2.2.0");
+    assert.ok(initRes.result.capabilities.resources, "server must declare resources capability");
+    assert.ok(initRes.result.capabilities.tools, "server must declare tools capability");
     rpc.notify("notifications/initialized", {});
 
-    // 2. tools/list
-    const listRes = await rpc.request("tools/list", {});
-    const toolNames = listRes.result.tools.map((t) => t.name).sort();
-    assert.deepEqual(toolNames, ["my_usage", "usage_report_now", "usage_reporter_status"]);
+    // 1b. resources/list & resources/read (MCP App single-file HTML)
+    const resList = await rpc.request("resources/list", {});
+    assert.equal(resList.result.resources.length, 1);
+    const uiRes = resList.result.resources[0];
+    assert.equal(uiRes.uri, "ui://antigravity-usage-monitor/dashboard.html");
+    assert.equal(uiRes.mimeType, "text/html;profile=mcp-app");
+    assert.equal(uiRes._meta?.ui?.prefersBorder, false);
 
-    // 3. my_usage (triggers sync, pulls /api/client-config, filters old non-window record, displays official quota & filter status)
+    const resRead = await rpc.request("resources/read", {
+      uri: "ui://antigravity-usage-monitor/dashboard.html",
+    });
+    assert.equal(resRead.result.contents.length, 1);
+    const uiContent = resRead.result.contents[0];
+    assert.equal(uiContent.uri, "ui://antigravity-usage-monitor/dashboard.html");
+    assert.equal(uiContent.mimeType, "text/html;profile=mcp-app");
+    assert.equal(uiContent._meta?.ui?.prefersBorder, false);
+    assert.ok(uiContent.text.includes("<!DOCTYPE html>"));
+    assert.ok(uiContent.text.includes("app_dashboard_snapshot"));
+    assert.ok(!/<(?:script|link)[^>]+https?:\/\//i.test(uiContent.text), "HTML must have zero external CDN scripts/styles");
+
+    // 2. tools/list (verify V2.2 MCP Apps metadata)
+    const listRes = await rpc.request("tools/list", {});
+    const toolsByName = Object.fromEntries(listRes.result.tools.map((t) => [t.name, t]));
+    const toolNames = Object.keys(toolsByName).sort();
+    assert.deepEqual(toolNames, [
+      "app_dashboard_snapshot",
+      "my_usage",
+      "usage_dashboard",
+      "usage_report_now",
+      "usage_reporter_status",
+    ]);
+
+    assert.equal(
+      toolsByName.usage_dashboard._meta?.ui?.resourceUri,
+      "ui://antigravity-usage-monitor/dashboard.html"
+    );
+    assert.deepEqual(toolsByName.usage_dashboard._meta?.["com.google.antigravity/ui"]?.entrypoints, [
+      { type: "aux_pane", title: "额度监控" },
+      { type: "global", title: "额度监控" },
+    ]);
+
+    assert.equal(
+      toolsByName.my_usage._meta?.ui?.resourceUri,
+      "ui://antigravity-usage-monitor/dashboard.html"
+    );
+    assert.equal(
+      toolsByName.my_usage._meta?.["com.google.antigravity/ui"],
+      undefined,
+      "my_usage must be inline-only (no aux_pane/global entrypoints)"
+    );
+
+    assert.deepEqual(toolsByName.app_dashboard_snapshot._meta?.ui?.visibility, ["app"]);
+
+    // 3. my_usage (triggers sync, returns BOTH Chinese report text AND structuredContent)
     const myRes = await rpc.request("tools/call", {
       name: "my_usage",
       arguments: { skip_sync: false },
@@ -367,7 +440,51 @@ test("MCP stdio V2.1 initialize, tools/list, usage_reporter_status, usage_report
     assert.ok(!myText.includes(carpoolEmail), "my_usage must never leak email plaintext");
     assert.ok(!myText.includes("agm_test_secret_tok"), "my_usage must never leak token");
 
-    // 4. usage_reporter_status (shows V2.1 filter & quota fields, never leaks token or email!)
+    const myStruct = myRes.result.structuredContent;
+    assert.ok(myStruct, "my_usage must return structuredContent for inline MCP App card");
+    assert.equal(myStruct.group.name, "美区 1 号车");
+    assert.equal(myStruct.member.seat_code, "车位1");
+    assert.equal(myStruct.group_seats.length, 2);
+    assert.equal(myStruct.group_seats[0].is_me, true);
+    assert.equal(myStruct.official_pools.gemini["5h"].remaining_pct, 90.56);
+    assert.equal(myStruct.account.account_status, "matched");
+
+    // 3b. usage_dashboard with empty {} arguments (entrypoint launch behavior)
+    const dashRes = await rpc.request("tools/call", {
+      name: "usage_dashboard",
+      arguments: {},
+    });
+    assert.equal(dashRes.result.isError, undefined);
+    assert.ok(dashRes.result.content[0].text.includes("美区 1 号车"));
+    assert.equal(dashRes.result.structuredContent?.group?.name, "美区 1 号车");
+    assert.equal(dashRes.result.structuredContent?.collector?.running, true);
+    const dashJson = JSON.stringify(dashRes.result);
+    assert.ok(!dashJson.includes(carpoolEmail));
+    assert.ok(!dashJson.includes("agm_test_secret_tok"));
+
+    // 3c. app_dashboard_snapshot (app-only silent refresh)
+    const snapRes = await rpc.request("tools/call", {
+      name: "app_dashboard_snapshot",
+      arguments: { sync: false },
+    });
+    assert.equal(snapRes.result.isError, undefined);
+    assert.equal(snapRes.result.structuredContent?.windows?.rolling_5h?.my_equivalent_points, 210.5);
+
+    // Verify status-cache.json was written next to stateFile with zero PII
+    const statusCachePath = path.join(tmpDir, "status-cache.json");
+    assert.equal(fs.existsSync(statusCachePath), true, "status-cache.json should be atomically created");
+    const statusCacheRaw = fs.readFileSync(statusCachePath, "utf8");
+    assert.ok(!statusCacheRaw.includes(carpoolEmail), "status-cache.json must never contain email");
+    assert.ok(!statusCacheRaw.includes("agm_test_secret_tok"), "status-cache.json must never contain token");
+    const statusCacheObj = JSON.parse(statusCacheRaw);
+    assert.equal(statusCacheObj.group_name, "美区 1 号车");
+    assert.equal(statusCacheObj.seat_code, "车位1");
+    assert.equal(statusCacheObj.my_points_5h, 210.5);
+    assert.equal(statusCacheObj.share_pct_5h, 22.5);
+    assert.equal(statusCacheObj.account_status, "matched");
+    assert.equal(statusCacheObj.official_latest.gemini["5h"].remaining_pct, 90.56);
+
+    // 4. usage_reporter_status (shows V2.2 fields, never leaks token or email!)
     const statusRes = await rpc.request("tools/call", {
       name: "usage_reporter_status",
       arguments: {},
@@ -377,7 +494,7 @@ test("MCP stdio V2.1 initialize, tools/list, usage_reporter_status, usage_report
     assert.ok(!statusText.includes(carpoolEmail), "Email plaintext must never appear in status output");
     const statusObj = JSON.parse(statusText);
     assert.equal(statusObj.running, true);
-    assert.equal(statusObj.client_version, "2.1.0");
+    assert.equal(statusObj.client_version, "2.2.0");
     assert.equal(statusObj.token_configured, true);
     assert.equal(statusObj.client_type, "mcp-node");
     assert.equal(statusObj.account_filter_enabled, true);
@@ -428,6 +545,18 @@ test("MCP stdio V2.1 initialize, tools/list, usage_reporter_status, usage_report
     });
     mock.server.closeAllConnections?.();
     await new Promise((r) => mock.server.close(r));
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("USAGE_APP_HTML_PATH overrides default MCP App HTML resource path for dev iteration", () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "agm-html-override-"));
+  try {
+    const customHtmlPath = path.join(tmpDir, "custom-dashboard.html");
+    fs.writeFileSync(customHtmlPath, "<!DOCTYPE html><html><body>custom-dev-ui</body></html>", "utf8");
+    const html = loadDashboardHtml({ env: { USAGE_APP_HTML_PATH: customHtmlPath } });
+    assert.ok(html.includes("custom-dev-ui"));
+  } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });

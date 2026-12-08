@@ -3,29 +3,46 @@
  * Entrypoint for `antigravity-usage-mcp` (Cross-platform Node.js 18+ ESM).
  *
  * Subcommands & Modes:
- *   - `setup`:     One-command install/update into `~/.gemini/config/mcp_config.json` + live connectivity check.
- *   - `uninstall`: Safely remove `antigravity-usage-monitor` from `mcp_config.json` (preserving all other entries).
- *   - Default:     Run as stdio MCP server with background periodic reporting.
- *   - `--dry-run`: Local scan & equivalent-point preview only (no HTTP request, no state mutation).
- *   - `--once`:    Scan incremental logs, upload to backend (or send heartbeat), and persist offsets.
+ *   - `statusline`: Ultra-fast (<30ms) Antigravity CLI native bottom statusLine renderer.
+ *   - `setup`:      One-command install/update of official Antigravity 2.0 plugin + CLI statusLine + live check.
+ *   - `uninstall`:  Safely remove plugin dir, legacy `mcp_config.json` entry, and owned CLI statusLine.
+ *   - Default:      Run as stdio MCP server (with MCP Apps UI) + background periodic reporting.
+ *   - `--dry-run`:  Local scan & equivalent-point preview only (no HTTP request, no state mutation).
+ *   - `--once`:     Scan incremental logs, upload to backend (or send heartbeat), and persist offsets.
  *   - `--my-usage`: Query personal usage report from backend and print Chinese summary.
  */
 
-import { fileURLToPath } from "node:url";
-import {
-  CLIENT_VERSION,
-  UsageReporterService,
-  formatMyUsageChineseReport,
-  loadReporterConfig,
-} from "../src/reporter.js";
-import { splitLogDirSpec } from "../src/scanner.js";
-import { startStdioMcpServer } from "../src/mcp-server.js";
-import {
-  formatSetupOutput,
-  formatUninstallOutput,
-  setupMcpConfig,
-  uninstallMcpConfig,
-} from "../src/setup.js";
+// Ultra-fast path for Antigravity CLI `statusLine`: avoid importing heavy MCP SDK / scanner / url modules.
+if (process.argv[2] === "statusline") {
+  const { runStatusLineCommand } = await import("../src/statusline.js");
+  try {
+    const res = await runStatusLineCommand(process.argv.slice(3));
+    if (res.output) {
+      process.stdout.write(res.output + "\n");
+    }
+    if (res.exitCode) {
+      process.exitCode = res.exitCode;
+    }
+  } catch (err) {
+    process.stderr.write(`statusline 错误：${err?.message || String(err)}\n`);
+    process.exitCode = 1;
+  }
+  process.exit(process.exitCode || 0);
+}
+
+const [
+  { fileURLToPath },
+  { CLIENT_VERSION, UsageReporterService, formatMyUsageChineseReport, loadReporterConfig },
+  { splitLogDirSpec },
+  { startStdioMcpServer },
+  { formatSetupOutput, formatUninstallOutput, setupMcpConfig, uninstallMcpConfig },
+] = await Promise.all([
+  import("node:url"),
+  import("../src/reporter.js"),
+  import("../src/scanner.js"),
+  import("../src/mcp-server.js"),
+  import("../src/setup.js"),
+]);
 
 const CURRENT_BIN_PATH = fileURLToPath(import.meta.url);
 
@@ -44,6 +61,9 @@ function parseArgs(argv) {
     myUsage: false,
     fromBeginning: false,
     skipVerify: false,
+    legacyMcpOnly: false,
+    noStatusLine: false,
+    forceStatusLine: false,
     json: false,
     help: false,
     version: false,
@@ -51,9 +71,12 @@ function parseArgs(argv) {
     apiToken: undefined,
     logDirs: [],
     stateFile: undefined,
+    statusCacheFile: undefined,
     deviceName: undefined,
     pollInterval: undefined,
     configPath: undefined,
+    pluginDir: undefined,
+    cliSettingsPath: undefined,
     mode: "local",
   };
 
@@ -85,6 +108,9 @@ function parseArgs(argv) {
     else if (flag === "--my-usage") opts.myUsage = true;
     else if (flag === "--from-beginning") opts.fromBeginning = true;
     else if (flag === "--skip-verify") opts.skipVerify = true;
+    else if (flag === "--legacy-mcp-only") opts.legacyMcpOnly = true;
+    else if (flag === "--no-statusline") opts.noStatusLine = true;
+    else if (flag === "--force-statusline") opts.forceStatusLine = true;
     else if (flag === "--json") opts.json = true;
     else if (flag === "-h" || flag === "--help") opts.help = true;
     else if (flag === "-v" || flag === "--version") opts.version = true;
@@ -92,6 +118,9 @@ function parseArgs(argv) {
     else if (flag === "--token") opts.apiToken = consumeValue();
     else if (flag === "--interval" || flag === "--poll-interval") opts.pollInterval = consumeValue();
     else if (flag === "--config-path") opts.configPath = consumeValue();
+    else if (flag === "--plugin-dir") opts.pluginDir = consumeValue();
+    else if (flag === "--cli-settings-path") opts.cliSettingsPath = consumeValue();
+    else if (flag === "--status-cache-file") opts.statusCacheFile = consumeValue();
     else if (flag === "--mode") opts.mode = consumeValue();
     else if (flag === "--log-dir") opts.logDirs.push(...splitLogDirSpec(consumeValue()));
     else if (flag === "--state-file") opts.stateFile = consumeValue();
@@ -107,25 +136,31 @@ function printHelp(subcommand = null) {
   if (subcommand === "setup") {
     process.stdout.write(
       [
-        "antigravity-usage-mcp setup — 一键写入 Antigravity MCP 配置并验证连通性",
-        "One-command installer for ~/.gemini/config/mcp_config.json (macOS / Windows / Linux)",
+        "antigravity-usage-mcp setup — 一键安装 Antigravity 2.0 原生常驻面板插件与 CLI 状态栏",
+        "One-command installer for Antigravity plugin, MCP config & CLI statusLine (macOS / Windows / Linux)",
         "",
         "用法 / Usage:",
         "  antigravity-usage-mcp setup --server <URL> --token <TOKEN> [选项]",
         "",
         "参数 / Options:",
-        "  --server <URL>         服务端公网地址（必填，例如 https://your-server.example.com）",
-        "  --token <TOKEN>        买家专属 API Token（必填，例如 agm_your_token）",
-        "  --interval <SEC>       自动上报间隔秒数（默认 300，最小 5）",
-        "  --config-path <PATH>   自定义 mcp_config.json 路径（默认 ~/.gemini/config/mcp_config.json）",
-        "  --mode <local|npx>     启动方式：local（默认，写入当前 Node 绝对路径；若检测到 _npx 缓存自动切 npx）或 npx",
-        "  --skip-verify          跳过写入后的 GET /api/my-usage 在线连通校验",
-        "  --json                 以 JSON 输出执行结果",
-        "  -h, --help             显示此帮助信息",
+        "  --server <URL>              服务端公网地址（必填，例如 https://your-server.example.com）",
+        "  --token <TOKEN>             买家专属 API Token（必填，例如 agm_your_token）",
+        "  --interval <SEC>            自动上报间隔秒数（默认 300，最小 5）",
+        "  --mode <local|npx>          启动方式：local（默认，写入当前 Node 绝对路径；_npx 缓存自动切 npx）或 npx",
+        "  --no-statusline             跳过配置 Antigravity CLI (~/.gemini/antigravity-cli/settings.json) 底部状态栏",
+        "  --force-statusline          若已有其他自定义 statusLine，强制替换为本插件状态栏（默认保留原配置）",
+        "  --legacy-mcp-only           仅写入旧版单一 ~/.gemini/config/mcp_config.json（不创建插件目录与 CLI 状态栏）",
+        "  --config-path <PATH>        自定义 mcp_config.json 路径（单独使用时兼容旧版单文件模式）",
+        "  --plugin-dir <PATH>         自定义插件目录（默认 ~/.gemini/config/plugins/antigravity-usage-monitor）",
+        "  --cli-settings-path <PATH>  自定义 CLI settings.json 路径（默认 ~/.gemini/antigravity-cli/settings.json）",
+        "  --status-cache-file <PATH>  自定义状态缓存路径（默认 ~/.antigravity-usage-monitor/status-cache.json）",
+        "  --skip-verify               跳过写入后的 GET /api/my-usage 在线连通校验",
+        "  --json                      以 JSON 输出执行结果",
+        "  -h, --help                  显示此帮助信息",
         "",
         "说明：",
-        "  - 若原 mcp_config.json 已存在，会先自动备份为 mcp_config.json.bak.<timestamp>，保留其他全部 MCP 配置。",
-        "  - 完成后请重启 Antigravity（IDE / 桌面端 / CLI），在对话中说「帮我查一下我的额度」即可调用 my_usage。",
+        "  - 默认一步安装官方插件目录（启用反重力 2.0 右侧栏/左侧栏常驻「额度监控」面板）+ 自动清理旧 mcp_config.json 重复项 + 配置 agy CLI 底部状态栏。",
+        "  - 修改任何已有配置文件前都会先自动备份（.bak.<timestamp>），完整保留其他 MCP 与 CLI 设置。",
         "",
       ].join("\n")
     );
@@ -135,16 +170,18 @@ function printHelp(subcommand = null) {
   if (subcommand === "uninstall") {
     process.stdout.write(
       [
-        "antigravity-usage-mcp uninstall — 从 Antigravity MCP 配置中安全移除本插件",
-        "Safely remove antigravity-usage-monitor from mcp_config.json while keeping all other servers.",
+        "antigravity-usage-mcp uninstall — 安全卸载本插件、旧 MCP 条目与 CLI 底部状态栏",
+        "Safely remove plugin directory, legacy mcp_config.json entry, and owned CLI statusLine.",
         "",
         "用法 / Usage:",
-        "  antigravity-usage-mcp uninstall [--config-path <PATH>] [--json]",
+        "  antigravity-usage-mcp uninstall [--config-path <PATH>] [--plugin-dir <PATH>] [--cli-settings-path <PATH>] [--json]",
         "",
         "参数 / Options:",
-        "  --config-path <PATH>   自定义 mcp_config.json 路径（默认 ~/.gemini/config/mcp_config.json）",
-        "  --json                 以 JSON 输出执行结果",
-        "  -h, --help             显示此帮助信息",
+        "  --config-path <PATH>        自定义 mcp_config.json 路径（单独使用时仅清理该文件）",
+        "  --plugin-dir <PATH>         自定义插件目录（默认 ~/.gemini/config/plugins/antigravity-usage-monitor）",
+        "  --cli-settings-path <PATH>  自定义 CLI settings.json 路径（默认 ~/.gemini/antigravity-cli/settings.json）",
+        "  --json                      以 JSON 输出执行结果",
+        "  -h, --help                  显示此帮助信息",
         "",
       ].join("\n")
     );
@@ -153,17 +190,19 @@ function printHelp(subcommand = null) {
 
   process.stdout.write(
     [
-      `antigravity-usage-mcp v${CLIENT_VERSION} — 跨平台透明反重力额度采集与 MCP 插件`,
-      "Cross-platform transparent Antigravity usage reporter & MCP server (metadata only, zero private content)",
+      `antigravity-usage-mcp v${CLIENT_VERSION} — 跨平台透明反重力额度采集、原生常驻面板与 CLI 状态栏插件`,
+      "Cross-platform transparent Antigravity usage reporter, MCP Apps dashboard & CLI statusLine plugin",
       "",
       "一键安装与卸载 / Quick Setup & Uninstall:",
       "  antigravity-usage-mcp setup --server <URL> --token <TOKEN> [options]",
-      "      自动备份并写入 ~/.gemini/config/mcp_config.json，写入后立即校验连通与额度",
-      "  antigravity-usage-mcp uninstall [--config-path <PATH>]",
-      "      安全移除本插件配置（先备份原文件，保留其他所有 MCP 条目）",
+      "      安装 Antigravity 2.0 原生插件 + 去重旧 mcp_config.json + 配置 agy CLI 底部状态栏并校验连通",
+      "  antigravity-usage-mcp uninstall [options]",
+      "      安全移除插件目录、旧版 mcp_config.json 条目与本插件的 CLI statusLine（先备份，保留其他配置）",
+      "  antigravity-usage-mcp statusline [--no-color] [--json]",
+      "      极速输出单行 Antigravity CLI 底部状态栏（<30ms，读取 stdin + 本地 status-cache.json）",
       "",
       "运行模式 / Runtime Modes:",
-      "  antigravity-usage-mcp                 启动 stdio MCP Server（自动后台定时上报）",
+      "  antigravity-usage-mcp                 启动 stdio MCP Server（提供 MCP Apps 常驻面板 + 后台定时上报）",
       "  antigravity-usage-mcp --dry-run       仅本地扫描估算增量（不上报、不改状态文件）",
       "  antigravity-usage-mcp --once          执行一次本地增量上报（无新增时发送心跳）",
       "  antigravity-usage-mcp --my-usage      先同步再打印本人的中文额度报告",
@@ -177,13 +216,16 @@ function printHelp(subcommand = null) {
       "  --skip-verify                  跳过安装后在线连通验证（仅 setup）",
       "  --log-dir <DIR>                对应 ANTIGRAVITY_LOG_DIRS（默认自动扫描 IDE + CLI brain 目录）",
       "  --state-file <PATH>            对应 USAGE_STATE_FILE（默认 ~/.antigravity-usage-monitor/state.json）",
+      "  --status-cache-file <PATH>     对应 USAGE_STATUS_CACHE_FILE（默认 ~/.antigravity-usage-monitor/status-cache.json）",
       "  --device-name <NAME>           对应 USAGE_DEVICE_NAME（默认主机名）",
       "  --from-beginning               从头扫描（配合 --dry-run 估算历史总量）",
       "  --json                         以 JSON 输出结果",
       "  -v, --version                  显示版本号 / Show version",
       "  -h, --help                     显示帮助信息 / Show help",
       "",
-      "V2.1 自动切号过滤与官方池子同步环境变量（均可选）：",
+      "V2.1 / V2.2 扩展环境变量（均可选）：",
+      "  USAGE_APP_HTML_PATH            覆盖 MCP App 面板 HTML 文件路径（便于 UI 热调试）",
+      "  USAGE_STATUS_CACHE_FILE        覆盖本地状态栏缓存路径（默认 ~/.antigravity-usage-monitor/status-cache.json）",
       "  USAGE_ACCOUNT_POLL_INTERVAL    双端账号状态检查间隔秒数（默认 15）",
       "  USAGE_SYNC_OFFICIAL_QUOTA      是否通过 agy usage --json 自动同步官方池子水位（默认 true）",
       "  USAGE_QUOTA_SYNC_INTERVAL      官方池子水位最小同步间隔秒数（默认 300）",
@@ -248,6 +290,12 @@ async function main() {
         token: opts.apiToken,
         interval: opts.pollInterval ?? 300,
         configPath: opts.configPath,
+        pluginDir: opts.pluginDir,
+        cliSettingsPath: opts.cliSettingsPath,
+        statusCacheFile: opts.statusCacheFile,
+        legacyMcpOnly: opts.legacyMcpOnly,
+        noStatusLine: opts.noStatusLine,
+        forceStatusLine: opts.forceStatusLine,
         mode: opts.mode,
         skipVerify: opts.skipVerify,
         binScriptPath: CURRENT_BIN_PATH,
@@ -276,6 +324,8 @@ async function main() {
     try {
       const result = uninstallMcpConfig({
         configPath: opts.configPath,
+        pluginDir: opts.pluginDir,
+        cliSettingsPath: opts.cliSettingsPath,
       });
       if (opts.json) {
         process.stdout.write(JSON.stringify(result, null, 2) + "\n");
@@ -294,6 +344,7 @@ async function main() {
     apiToken: opts.apiToken,
     logDirs: opts.logDirs.length > 0 ? opts.logDirs : undefined,
     stateFile: opts.stateFile,
+    statusCacheFile: opts.statusCacheFile,
     deviceName: opts.deviceName,
     pollInterval: opts.pollInterval,
   };

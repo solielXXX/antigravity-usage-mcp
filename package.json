@@ -1,7 +1,7 @@
 {
   "name": "antigravity-usage-mcp",
-  "version": "2.1.0",
-  "description": "Cross-platform transparent Antigravity usage reporter & MCP server (metadata only, zero private content)",
+  "version": "2.2.0",
+  "description": "Cross-platform transparent Antigravity usage reporter, MCP Apps dashboard & CLI statusLine plugin (metadata only, zero private content)",
   "type": "module",
   "license": "MIT",
   "repository": {
@@ -15,9 +15,11 @@
   "keywords": [
     "antigravity",
     "mcp",
+    "mcp-apps",
     "model-context-protocol",
     "usage-monitor",
     "quota",
+    "statusline",
     "gemini",
     "claude"
   ],
@@ -30,15 +32,22 @@
   "files": [
     "LICENSE",
     "README.md",
+    "assets/",
     "bin/",
-    "src/"
+    "src/",
+    "ui/"
   ],
   "scripts": {
+    "build:ui": "node ./scripts/build-ui.mjs",
     "start": "node ./bin/antigravity-usage-mcp.js",
     "dry-run": "node ./bin/antigravity-usage-mcp.js --dry-run",
     "test": "node --test test/*.test.js"
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.12.0"
+  },
+  "devDependencies": {
+    "@modelcontextprotocol/ext-apps": "^2.0.4",
+    "esbuild": "^0.28.2"
   }
 }

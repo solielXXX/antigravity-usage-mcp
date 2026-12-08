@@ -387,6 +387,7 @@ export class QuotaSyncService {
         synced: true,
         status: this.lastStatus,
         snapshots_count: snapshots.length,
+        snapshots,
         server_response: data,
       };
     } catch (err) {
