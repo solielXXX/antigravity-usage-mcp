@@ -475,7 +475,7 @@ export async function verifyUsageConnection({
     return {
       ok: false,
       status: null,
-      error: `无法连接到服务端 ${serverUrl}：${reason}`,
+      error: `无法连接到服务端：${reason}`,
     };
   } finally {
     clearTimeout(timer);
@@ -818,7 +818,7 @@ export function formatSetupOutput(result) {
   } else {
     lines.push(`启动模式：local 本地直连（${result.entry.command} ${result.entry.args[0]}）`);
   }
-  lines.push(`上报服务端：${result.serverUrl}（每 ${result.interval} 秒自动同步）`);
+  lines.push(`上报：每 ${result.interval} 秒自动同步到车队服务端`);
   lines.push("");
 
   if (result.skipVerify) {
@@ -853,9 +853,6 @@ export function formatSetupOutput(result) {
     lines.push(`当前状态：${over.is_overage ? `⚠ 用量偏高（${(over.reasons || []).join("；")}）` : "✓ 用量正常"}`);
     if (result.statusCacheSeeded) {
       lines.push(`CLI 状态缓存：✓ 已预热（${result.statusCachePath}），打开 agy CLI 即刻生效`);
-    }
-    if (g.share_url || g.share_path) {
-      lines.push(`本车脱敏公开看板：${g.share_url || g.share_path}`);
     }
   } else {
     lines.push(`连通性验证：✗ 失败 — ${result.verification?.error || "未知错误"}`);

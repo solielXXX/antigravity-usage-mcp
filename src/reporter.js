@@ -493,7 +493,6 @@ export class UsageReporterService {
         dry_run: Boolean(dryRun),
         reported: false,
         error: errMsg,
-        server_url: this.config.serverUrl,
         log_dirs: this.getScanLogDirs(),
         ...extra,
       };
@@ -589,7 +588,6 @@ export class UsageReporterService {
         reported: false,
         heartbeat_sent: false,
         skipped: "lock_busy",
-        server_url: this.config.serverUrl,
         log_dirs: this.getScanLogDirs(),
       };
     }
@@ -722,7 +720,6 @@ export class UsageReporterService {
       heartbeat_sent: true,
       pending_batch_resent: pendingFlushed.sent,
       pending_batch_records: pendingFlushed.records,
-      server_url: this.config.serverUrl,
       log_dirs: this.getScanLogDirs(),
       server_response: serverResponse,
       official_quota_sync: quotaSyncRes,
@@ -791,7 +788,6 @@ export class UsageReporterService {
       running: this._running,
       client_type: this.config.clientType,
       client_version: CLIENT_VERSION,
-      server_url: this.config.serverUrl,
       log_dirs: this.getScanLogDirs(),
       existing_log_dirs: existingDirs,
       state_file: this.config.stateFile,
@@ -946,8 +942,6 @@ export function formatMyUsageChineseReport(data, syncNote = null, localMeta = nu
     }
   }
   if (m.expires_at) lines.push(`车位到期：${m.expires_at}`);
-  const board = g.share_url || g.share_path;
-  if (board) lines.push(`全车明细看板：${board}`);
   if (syncNote) lines.push(`同步：${syncNote}`);
   if (overFair && !over.is_overage) {
     lines[headerIndex] = lines[headerIndex].replace("✓ 用量正常", "⚠ 超出每人份额");
@@ -1060,8 +1054,6 @@ export function buildDashboardStructuredContent(data, syncNote = null, localMeta
       budget_points_5h: g.budget_points_5h != null ? Number(g.budget_points_5h) : null,
       budget_points_7d: g.budget_points_7d != null ? Number(g.budget_points_7d) : null,
       overage_share_pct: g.overage_share_pct != null ? Number(g.overage_share_pct) : null,
-      share_path: g.share_path || null,
-      share_url: g.share_url || null,
     },
     overage: {
       is_overage: Boolean(over.is_overage),

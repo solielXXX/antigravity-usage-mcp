@@ -85,7 +85,7 @@ export const TOOLS = [
     name: "my_usage",
     title: "查询我的额度",
     description:
-      "查询我自己在所属反重力（Antigravity）家庭组的近 5 小时 / 今日 / 近 7 天额度消耗、占全车百分比、本车官方实时 5h/每周池子剩余水位、账号过滤状态、是否超额提醒，以及本车脱敏公平看板链接。默认会先同步一次本地新增增量。",
+      "查询我自己在所属反重力（Antigravity）家庭组的近 5 小时 / 今日 / 近 7 天额度消耗、占全车百分比、本车官方实时 5h/每周池子剩余水位、账号过滤状态、是否超额提醒。默认会先同步一次本地新增增量。",
     inputSchema: {
       type: "object",
       properties: {
@@ -329,7 +329,7 @@ export async function startStdioMcpServer(configOverrides = {}) {
 
   service.start();
   process.stderr.write(
-    `[antigravity-usage-mcp] started v${CLIENT_VERSION} (server=${config.serverUrl}, dirs=${config.logDirs.join(",")}, interval=${config.pollInterval}s)\n`
+    `[antigravity-usage-mcp] started v${CLIENT_VERSION} (dirs=${config.logDirs.join(",")}, interval=${config.pollInterval}s)\n`
   );
 
   const shutdown = () => {
