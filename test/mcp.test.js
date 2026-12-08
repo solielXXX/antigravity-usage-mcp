@@ -477,7 +477,8 @@ test("MCP stdio V2.2 initialize, resources, MCP Apps tools, status-cache, and my
     assert.ok(myText.includes("Gemini：本周 2.6%，这 5 小时 2.1%"), myText);
     assert.ok(myText.includes("Claude/GPT：本周刚重置"), myText);
     assert.ok(!/\d 点/.test(myText), "points are no longer shown to users");
-    assert.ok(myText.includes("/share/abc123slug"));
+    assert.ok(!myText.includes("/share/"), "the share board link is not shown");
+    assert.ok(!myText.includes("127.0.0.1"), "the server address is not shown");
     assert.ok(myText.includes("车队额度（官方剩余）"));
     assert.ok(myText.includes("还剩 91%"));
     assert.ok(myText.includes("还剩 88%"));
@@ -542,6 +543,7 @@ test("MCP stdio V2.2 initialize, resources, MCP Apps tools, status-cache, and my
     const statusText = statusRes.result.content[0].text;
     assert.ok(!statusText.includes("agm_test_secret_tok"), "API token must never appear in status output");
     assert.ok(!statusText.includes(carpoolEmail), "Email plaintext must never appear in status output");
+    assert.ok(!statusText.includes("127.0.0.1"), "the server address is not shown");
     const statusObj = JSON.parse(statusText);
     assert.equal(statusObj.running, true);
     assert.equal(statusObj.client_version, "2.2.0");
@@ -559,6 +561,7 @@ test("MCP stdio V2.2 initialize, resources, MCP Apps tools, status-cache, and my
       name: "usage_report_now",
       arguments: { dry_run: true, from_beginning: true },
     });
+    assert.ok(!dryRes.result.content[0].text.includes("127.0.0.1"), "the server address is not shown");
     const dryObj = JSON.parse(dryRes.result.content[0].text);
     assert.equal(dryObj.ok, true);
     assert.equal(dryObj.dry_run, true);

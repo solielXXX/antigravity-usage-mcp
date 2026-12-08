@@ -27,7 +27,6 @@ const state = {
   autoRefreshEnabled: true,
   countdownSec: AUTO_REFRESH_SECONDS,
   hasReceivedToolResult: false,
-  hostCaps: {},
   theme: "light",
 };
 
@@ -75,11 +74,6 @@ function quotaBarClass(pct) {
   if (v >= 50) return "bar-high";
   if (v >= 20) return "bar-mid";
   return "bar-low";
-}
-
-function isHttpUrl(url) {
-  if (typeof url !== "string") return false;
-  return /^https?:\/\/[^\s]+$/i.test(url.trim());
 }
 
 function applyThemeContext(ctx) {
@@ -277,7 +271,6 @@ function render() {
 
   const models = Array.isArray(curWin.my_models) ? curWin.my_models : [];
 
-  const canOpenLink = Boolean(state.hostCaps?.openLinks) && isHttpUrl(group.share_url);
   const autoLabel = state.autoRefreshEnabled
     ? `自动 ${state.countdownSec}s`
     : "自动已停";
@@ -560,11 +553,6 @@ function render() {
               skippedText
             )}${esc(errCountText)}</span>
           </div>
-          ${
-            canOpenLink
-              ? `<button id="btn-open-board" class="btn">打开浏览器看板 ↗</button>`
-              : ""
-          }
         </div>
         <div class="privacy-note">
           只统计模型名和用量数字，不上传对话内容、邮箱或密码。
@@ -604,19 +592,6 @@ function bindActions() {
       }
     });
   });
-
-  const openBtn = document.getElementById("btn-open-board");
-  if (openBtn) {
-    openBtn.addEventListener("click", async () => {
-      const url = state.snapshot?.group?.share_url;
-      if (!isHttpUrl(url)) return;
-      try {
-        await app.openLink({ url });
-      } catch {
-        // Ignore if host declines openLink
-      }
-    });
-  }
 }
 
 async function refreshSnapshot({ sync = false } = {}) {
@@ -677,7 +652,6 @@ async function boot() {
 
   try {
     await app.connect();
-    state.hostCaps = app.getHostCapabilities() || {};
     applyThemeContext(app.getHostContext());
   } catch (err) {
     state.loading = false;

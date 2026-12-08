@@ -34,7 +34,7 @@ npm install -g github:solielXXX/antigravity-usage-mcp && antigravity-usage-mcp s
 重启 **Antigravity**（桌面端 / IDE / CLI）后，提供三种原生视图：
 
 1. **Antigravity 2.0 右侧常驻侧边栏（`aux_pane`）**：点击右上/右侧栏的 **「+」** 菜单，选择 **「额度监控」**，即可固定在对话旁常驻显示，每 60 秒自动静默刷新官方 5h/每周池子水位、个人消耗、全车脱敏车位占比和账号状态。
-2. **Antigravity 2.0 左侧栏全屏看板（`global`）**：点击左侧栏 **Plugins → Usage Monitor → 额度监控**，打开宽屏双栏看板，并可一键跳转浏览器脱敏公开看板。
+2. **Antigravity 2.0 左侧栏全屏看板（`global`）**：点击左侧栏 **Plugins → Usage Monitor → 额度监控**，打开宽屏双栏看板。面板和聊天回复里都不显示服务端地址，也不再提供浏览器看板链接。
 3. **聊天内嵌卡片 & `agy` CLI 底部常驻状态栏**：
    - 在任意对话里说一句：**「帮我查一下我的额度」**（调用 `my_usage`），在 Antigravity 2.0 对话流中直接渲染紧凑交互卡片，在 CLI 下正常输出中文报告。
    - 在终端运行 `agy` 时，底部状态栏自动常驻显示：
