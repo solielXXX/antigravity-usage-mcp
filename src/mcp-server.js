@@ -151,7 +151,7 @@ export const TOOLS = [
         },
         from_beginning: {
           type: "boolean",
-          description: "仅建议配合 dry_run=true 使用：忽略已保存偏移量从头估算（默认 false）",
+          description: "只能配合 dry_run=true 使用：忽略已保存偏移量从头估算（不配合 dry_run 会被拒绝，防止历史用量重复上报；默认 false）",
           default: false,
         },
       },

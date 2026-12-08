@@ -333,6 +333,13 @@ test("MCP stdio V2.2 initialize, resources, MCP Apps tools, status-cache, and my
     "utf8"
   );
   const stateFile = path.join(tmpDir, "state.json");
+  // Simulate an already-installed client (baseline done before these transcripts appeared),
+  // so the first run treats them as new files instead of pre-install history.
+  fs.writeFileSync(
+    stateFile,
+    JSON.stringify({ version: 1, files: {}, baseline_at: "2026-12-01T00:00:00Z" }),
+    "utf8"
+  );
 
   const mock = await startMockBackend({ boundEmailHash: boundHash });
   const child = spawn(process.execPath, [BIN_PATH], {
@@ -430,13 +437,13 @@ test("MCP stdio V2.2 initialize, resources, MCP Apps tools, status-cache, and my
     const myText = myRes.result.content[0].text;
     assert.ok(myText.includes("美区 1 号车"));
     assert.ok(myText.includes("车位1"));
-    assert.ok(myText.includes("210.5 pt"));
+    assert.ok(myText.includes("210.5 点"));
     assert.ok(myText.includes("22.5%"));
     assert.ok(myText.includes("/share/abc123slug"));
-    assert.ok(myText.includes("本车官方实时池子水位"));
-    assert.ok(myText.includes("90.56%"));
-    assert.ok(myText.includes("88.26%"));
-    assert.ok(myText.includes("账号过滤：已启用"));
+    assert.ok(myText.includes("车队额度（官方剩余）"));
+    assert.ok(myText.includes("还剩 91%"));
+    assert.ok(myText.includes("还剩 88%"));
+    assert.ok(myText.includes("100 点 ≈ 1 美元"));
     assert.ok(!myText.includes(carpoolEmail), "my_usage must never leak email plaintext");
     assert.ok(!myText.includes("agm_test_secret_tok"), "my_usage must never leak token");
 

@@ -218,7 +218,7 @@ function printHelp(subcommand = null) {
       "  --state-file <PATH>            对应 USAGE_STATE_FILE（默认 ~/.antigravity-usage-monitor/state.json）",
       "  --status-cache-file <PATH>     对应 USAGE_STATUS_CACHE_FILE（默认 ~/.antigravity-usage-monitor/status-cache.json）",
       "  --device-name <NAME>           对应 USAGE_DEVICE_NAME（默认主机名）",
-      "  --from-beginning               从头扫描（配合 --dry-run 估算历史总量）",
+      "  --from-beginning               从头扫描（只能配合 --dry-run 估算历史总量，--once 时会被拒绝）",
       "  --json                         以 JSON 输出结果",
       "  -v, --version                  显示版本号 / Show version",
       "  -h, --help                     显示帮助信息 / Show help",
@@ -250,13 +250,13 @@ function printDryRunSummary(res) {
     `发现 JSONL：${res.files_discovered} 个（跳过镜像 ${res.files_skipped_mirrors} 个，新增字节文件 ${res.files_with_new_bytes} 个）`,
     `解析记录：${res.raw_records_parsed} 条${skippedPart} -> 聚合桶 ${res.aggregated_buckets} 个`,
     `Token 汇总：输入 ${res.total_input_tokens} | 输出 ${res.total_output_tokens} | 思考 ${res.total_thinking_tokens} | 缓存 ${res.total_cache_read_tokens} | 轮次 ${res.total_turns}`,
-    `预估等效点数：${res.estimated_equivalent_points} pt`,
+    `预估用量：${res.estimated_equivalent_points} 点（100 点 ≈ 1 美元）`,
   ];
   if (res.models && res.models.length > 0) {
     lines.push("按模型拆分：");
     for (const m of res.models) {
       lines.push(
-        `  - ${m.model} [${m.pool}]: ${m.equivalent_points} pt | ${m.turns} 轮 | in=${m.input_tokens} out=${m.output_tokens} think=${m.thinking_tokens} cache=${m.cache_read_tokens}`
+        `  - ${m.model} [${m.pool}]: ${m.equivalent_points} 点 | ${m.turns} 轮 | in=${m.input_tokens} out=${m.output_tokens} think=${m.thinking_tokens} cache=${m.cache_read_tokens}`
       );
     }
   }
@@ -374,7 +374,7 @@ async function main() {
           ? ` | 跳过非车队号：${res.records_skipped_other_account} 条`
           : "";
       process.stdout.write(
-        `=== 上报成功 ===\n服务端：${res.server_url}\n解析记录：${res.raw_records_parsed} 条${skippedStr} | 聚合桶：${res.aggregated_buckets} 个 | 预估点数：${res.estimated_equivalent_points} pt | 心跳已更新\n`
+        `=== 上报成功 ===\n服务端：${res.server_url}\n解析记录：${res.raw_records_parsed} 条${skippedStr} | 聚合桶：${res.aggregated_buckets} 个 | 预估用量：${res.estimated_equivalent_points} 点 | 心跳已更新\n`
       );
     }
     if (!res.ok) process.exitCode = 1;

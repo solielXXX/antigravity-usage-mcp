@@ -142,13 +142,6 @@ function mergeQuotaNumbers(stdinQuota, cacheOfficial) {
   };
 }
 
-function fmtPtsCompact(pts) {
-  const v = Number(pts);
-  if (!Number.isFinite(v)) return "0pt";
-  if (v >= 100) return `${Math.round(v)}pt`;
-  return `${Number(v.toFixed(1))}pt`;
-}
-
 function fmtPctCompact(pct) {
   const v = Number(pct);
   if (!Number.isFinite(v)) return "0%";
@@ -179,35 +172,34 @@ function shortGroupLabel(groupName, seatCode) {
   return g || s || "额度监控";
 }
 
+/**
+ * How much of the car's official quota is left. Gemini is the main pool; the Claude/GPT
+ * pool is shown only when Gemini numbers are unavailable.
+ *   full:    "车队还剩 93%（本周 81%）"
+ *   compact: "剩 93%"
+ */
 function formatQuotaPart(q, { compact = false, useColor = true } = {}) {
-  const parts = [];
-  if (q.gemini_5h !== null) {
-    parts.push(
-      `G5h ${colorize(`${q.gemini_5h}%`, pctColor(q.gemini_5h), useColor)}`
-    );
-  }
-  if (!compact && q.gemini_weekly !== null) {
-    parts.push(
-      `周 ${colorize(`${q.gemini_weekly}%`, pctColor(q.gemini_weekly), useColor)}`
-    );
-  }
-  if (parts.length === 0) {
-    if (q.third_party_5h !== null) {
-      parts.push(
-        `3P5h ${colorize(`${q.third_party_5h}%`, pctColor(q.third_party_5h), useColor)}`
-      );
+  const pct = (v) => colorize(`${v}%`, pctColor(v), useColor);
+  const build = (prefix, fiveH, weekly) => {
+    if (fiveH !== null) {
+      if (compact) return `剩 ${pct(fiveH)}`;
+      return `${prefix}还剩 ${pct(fiveH)}${weekly !== null ? `（本周 ${pct(weekly)}）` : ""}`;
     }
-    if (!compact && q.third_party_weekly !== null) {
-      parts.push(
-        `周 ${colorize(`${q.third_party_weekly}%`, pctColor(q.third_party_weekly), useColor)}`
-      );
+    if (weekly !== null) {
+      return compact ? `本周剩 ${pct(weekly)}` : `${prefix}本周还剩 ${pct(weekly)}`;
     }
-  }
-  return parts.join(" · ");
+    return "";
+  };
+  return (
+    build("车队", q.gemini_5h, q.gemini_weekly) ||
+    build("Claude/GPT ", q.third_party_5h, q.third_party_weekly)
+  );
 }
 
 /**
  * Render a single-line status bar string from parsed stdin payload + local status cache.
+ *
+ *   🚗 美区1号车·车位1 │ 车队还剩 93%（本周 81%）│ 我占全车 23%（近5h）│ 车队号
  */
 export function renderStatusLine({
   stdinData = null,
@@ -227,23 +219,28 @@ export function renderStatusLine({
   const cache = cacheData && typeof cacheData === "object" ? cacheData : null;
   const mergedQuota = mergeQuotaNumbers(stdinQuota, cache?.official_latest);
   const sep = colorize(" │ ", ANSI.gray, useColor);
+  const fit = (candidates) => {
+    if (!width) return candidates[0];
+    return (
+      candidates.find((c) => displayWidth(c) <= width) ||
+      truncateToWidth(candidates[candidates.length - 1], width)
+    );
+  };
 
   // Case 1: No cache yet
   if (!cache || (!cache.group_name && !cache.seat_code && cache.my_points_5h === null)) {
     const quotaFull = formatQuotaPart(mergedQuota, { compact: false, useColor });
     const quotaCompact = formatQuotaPart(mergedQuota, { compact: true, useColor });
-    let line;
-    if (quotaFull) {
-      const full = `${colorize("🚗 额度监控", ANSI.cyan, useColor)}${sep}${quotaFull}${sep}${colorize("待同步", ANSI.gray, useColor)}`;
-      const compact = `${colorize("🚗", ANSI.cyan, useColor)} ${quotaCompact || quotaFull} ${colorize("待同步", ANSI.gray, useColor)}`;
-      line = width && displayWidth(full) > width ? compact : full;
-    } else {
-      line = colorize("🚗 额度监控 · 待同步", ANSI.gray, useColor);
-    }
-    const finalText = width && displayWidth(line) > width ? truncateToWidth(line, width) : line;
+    const waiting = colorize("待同步", ANSI.gray, useColor);
+    const line = quotaFull
+      ? fit([
+          `${colorize("🚗 额度监控", ANSI.cyan, useColor)}${sep}${quotaFull}${sep}${waiting}`,
+          `${colorize("🚗", ANSI.cyan, useColor)} ${quotaCompact} ${waiting}`,
+        ])
+      : fit([colorize("🚗 额度监控 · 待同步", ANSI.gray, useColor)]);
     return {
-      text: finalText,
-      plain: stripAnsi(finalText),
+      text: line,
+      plain: stripAnsi(line),
       state: "unsynced",
       quota: mergedQuota,
     };
@@ -255,13 +252,12 @@ export function renderStatusLine({
     cache.account_status === "switched_out" || cache.cli_mode === "other";
   const isOverage = Boolean(cache.overage);
 
-  // Case 2: Switched out to personal/other account
+  // Case 2: Switched out to a non-carpool account
   if (switchedOut) {
-    const full = `${colorize(`🚗 ${labelFull}`, ANSI.cyan, useColor)}${sep}${colorize("已切他号(暂停统计)", ANSI.yellow, useColor)}`;
-    const compact = `${colorize(`🚗 ${labelShort}`, ANSI.cyan, useColor)}${sep}${colorize("已切他号", ANSI.yellow, useColor)}`;
-    let chosen = full;
-    if (width && displayWidth(chosen) > width) chosen = compact;
-    if (width && displayWidth(chosen) > width) chosen = truncateToWidth(chosen, width);
+    const chosen = fit([
+      `${colorize(`🚗 ${labelFull}`, ANSI.cyan, useColor)}${sep}${colorize("已切到非车队号（暂停统计）", ANSI.yellow, useColor)}`,
+      `${colorize(`🚗 ${labelShort}`, ANSI.cyan, useColor)}${sep}${colorize("非车队号", ANSI.yellow, useColor)}`,
+    ]);
     return {
       text: chosen,
       plain: stripAnsi(chosen),
@@ -277,62 +273,25 @@ export function renderStatusLine({
   const quotaFull = formatQuotaPart(mergedQuota, { compact: false, useColor });
   const quotaCompact = formatQuotaPart(mergedQuota, { compact: true, useColor });
 
-  const hasMyUsage = cache.my_points_5h !== null && cache.my_points_5h !== undefined;
-  const myFull = hasMyUsage
-    ? `我5h ${colorize(
-        `${fmtPtsCompact(cache.my_points_5h)}(${fmtPctCompact(cache.share_pct_5h)})`,
-        isOverage ? ANSI.yellow : ANSI.bold,
-        useColor
-      )}`
-    : "";
-  const myShort = hasMyUsage
-    ? `我${fmtPtsCompact(cache.my_points_5h)}(${fmtPctCompact(cache.share_pct_5h)})`
-    : "";
-  const myTiny = hasMyUsage ? fmtPctCompact(cache.share_pct_5h) : "";
+  // "My share of the whole car in the last 5 hours" — one percentage, no points.
+  const hasMyUsage =
+    cache.share_pct_5h !== null && cache.share_pct_5h !== undefined && Number.isFinite(Number(cache.share_pct_5h));
+  const shareText = hasMyUsage ? fmtPctCompact(cache.share_pct_5h) : "";
+  const shareColor = isOverage ? ANSI.yellow : ANSI.bold;
+  const myFull = hasMyUsage ? `我占全车 ${colorize(shareText, shareColor, useColor)}（近5h）` : "";
+  const myShort = hasMyUsage ? `我占 ${colorize(shareText, shareColor, useColor)}` : "";
+  const myTiny = hasMyUsage ? `我 ${colorize(shareText, shareColor, useColor)}` : "";
 
-  const accTag =
-    cache.account_status === "matched"
-      ? colorize("车队号", ANSI.green, useColor)
-      : cache.account_status === "unbound"
-        ? colorize("全量", ANSI.gray, useColor)
-        : "";
+  const accTag = cache.account_status === "matched" ? colorize("车队号", ANSI.green, useColor) : "";
 
   const buildSegments = (segs) => segs.filter(Boolean).join(sep);
-
-  // Candidate layouts from widest to narrowest
-  const candidates = [
-    buildSegments([
-      colorize(`🚗 ${labelFull}`, ANSI.cyan, useColor),
-      overageBadge,
-      quotaFull,
-      myFull,
-      accTag,
-    ]),
-    buildSegments([
-      colorize(`🚗 ${labelFull}`, ANSI.cyan, useColor),
-      overageBadge,
-      quotaFull,
-      myShort,
-    ]),
-    buildSegments([
-      colorize(`🚗 ${labelShort}`, ANSI.cyan, useColor),
-      overageBadge,
-      quotaCompact || quotaFull,
-      myShort,
-    ]),
-    buildSegments([
-      colorize(`🚗 ${labelShort}`, ANSI.cyan, useColor),
-      overageBadge,
-      quotaCompact,
-      myTiny,
-    ]),
-  ];
-
-  let chosen = candidates[0];
-  if (width) {
-    const fitting = candidates.find((c) => displayWidth(c) <= width);
-    chosen = fitting || truncateToWidth(candidates[candidates.length - 1], width);
-  }
+  const chosen = fit([
+    buildSegments([colorize(`🚗 ${labelFull}`, ANSI.cyan, useColor), overageBadge, quotaFull, myFull, accTag]),
+    buildSegments([colorize(`🚗 ${labelFull}`, ANSI.cyan, useColor), overageBadge, quotaFull, myFull]),
+    buildSegments([colorize(`🚗 ${labelShort}`, ANSI.cyan, useColor), overageBadge, quotaFull, myShort]),
+    buildSegments([colorize(`🚗 ${labelShort}`, ANSI.cyan, useColor), overageBadge, quotaCompact, myShort]),
+    buildSegments([colorize(`🚗 ${labelShort}`, ANSI.cyan, useColor), overageBadge, quotaCompact, myTiny]),
+  ]);
 
   return {
     text: chosen,

@@ -24,6 +24,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { CLIENT_VERSION } from "./reporter.js";
 import { expandHome } from "./scanner.js";
+import { POINTS_HINT, fmtPoints, fmtShare, fmtUsdFromPoints } from "./display-format.js";
 import {
   buildCachePatchFromMyUsage,
   getDefaultStatusCachePath,
@@ -838,15 +839,12 @@ export function formatSetupOutput(result) {
       }`
     );
     lines.push(
-      `额度摘要：近 5h ${Number(w5.my_equivalent_points || 0).toFixed(1)} pt（占全车 ${Number(
-        w5.share_pct || 0
-      ).toFixed(1)}%） | 今日 ${Number(wt.my_equivalent_points || 0).toFixed(1)} pt | 近 7d ${Number(
-        w7.my_equivalent_points || 0
-      ).toFixed(1)} pt`
+      `你的用量：近 5 小时占全车 ${fmtShare(w5.share_pct)}（${fmtPoints(w5.my_equivalent_points)} 点）| 今天 ${fmtPoints(
+        wt.my_equivalent_points
+      )} 点 | 近 7 天 ${fmtPoints(w7.my_equivalent_points)} 点（约 ${fmtUsdFromPoints(w7.my_equivalent_points)}）`
     );
-    lines.push(
-      `当前状态：${over.is_overage ? `⚠ 触发超额提醒（${(over.reasons || []).join("；")}）` : "✓ 用量均衡正常"}`
-    );
+    lines.push(POINTS_HINT);
+    lines.push(`当前状态：${over.is_overage ? `⚠ 用量偏高（${(over.reasons || []).join("；")}）` : "✓ 用量正常"}`);
     if (result.statusCacheSeeded) {
       lines.push(`CLI 状态缓存：✓ 已预热（${result.statusCachePath}），打开 agy CLI 即刻生效`);
     }

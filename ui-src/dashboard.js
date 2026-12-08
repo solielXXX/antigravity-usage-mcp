@@ -4,6 +4,13 @@ import {
   applyHostFonts,
   applyHostStyleVariables,
 } from "@modelcontextprotocol/ext-apps";
+import {
+  POINTS_HINT,
+  fmtAccountModeCn,
+  fmtPoints,
+  fmtResetLocal,
+  fmtUsdFromPoints,
+} from "../src/display-format.js";
 
 const AUTO_REFRESH_SECONDS = 60;
 const FALLBACK_FETCH_DELAY_MS = 1500;
@@ -36,18 +43,8 @@ function esc(val) {
     .replace(/'/g, "&#39;");
 }
 
-function fmtNum(n) {
-  const v = Number(n || 0);
-  if (!Number.isFinite(v)) return "0";
-  if (v >= 1_000_000) return `${(v / 1_000_000).toFixed(2)}M`;
-  if (v >= 1_000) return `${(v / 1_000).toFixed(1)}K`;
-  return String(Math.round(v));
-}
-
 function fmtPts(n) {
-  const v = Number(n || 0);
-  if (!Number.isFinite(v)) return "0.0";
-  return v >= 1000 ? v.toFixed(0) : v.toFixed(1);
+  return fmtPoints(n);
 }
 
 function fmtPct(n) {
@@ -58,18 +55,8 @@ function fmtPct(n) {
 }
 
 function fmtResetCountdown(resetIso) {
-  if (!resetIso) return "满额/未计时";
-  const ts = Date.parse(resetIso);
-  if (Number.isNaN(ts) || new Date(ts).getUTCFullYear() <= 1970) return "满额/未计时";
-  const diffMs = ts - Date.now();
-  if (diffMs <= 0) return "即将重置";
-  const totalMins = Math.ceil(diffMs / 60000);
-  const days = Math.floor(totalMins / (24 * 60));
-  const hours = Math.floor((totalMins % (24 * 60)) / 60);
-  const mins = totalMins % 60;
-  if (days > 0) return `${days}天${hours}h 后重置`;
-  if (hours > 0) return `${hours}h${mins}m 后重置`;
-  return `${Math.max(1, mins)}m 后重置`;
+  const local = fmtResetLocal(resetIso);
+  return local ? `${local} 重置` : "";
 }
 
 function fmtLocalTime(isoStr) {
@@ -81,7 +68,7 @@ function fmtLocalTime(isoStr) {
 }
 
 function fmtModeCn(mode) {
-  return { carpool: "车队号", other: "已切他号", unknown: "待识别" }[mode] || "未知";
+  return fmtAccountModeCn(mode);
 }
 
 function quotaBarClass(pct) {
@@ -140,6 +127,11 @@ function extractSnapshotFromToolResult(result) {
   return { error: "返回中不包含结构化额度数据" };
 }
 
+function resetSpan(resetIso) {
+  const txt = fmtResetCountdown(resetIso);
+  return txt ? `<span class="quota-reset"> · ${esc(txt)}</span>` : "";
+}
+
 function renderPoolBox(title, poolKey, officialPool, fallbackSnap) {
   const b5 = officialPool?.["5h"] || null;
   const bw = officialPool?.weekly || null;
@@ -152,10 +144,10 @@ function renderPoolBox(title, poolKey, officialPool, fallbackSnap) {
       rows.push(`
         <div class="quota-row">
           <div class="quota-meta">
-            <span class="quota-label">5h 池</span>
+            <span class="quota-label">5 小时额度</span>
             <span>
-              <span class="quota-val">${esc(fmtPct(pct))}</span>
-              <span class="quota-reset"> · ${esc(fmtResetCountdown(b5.reset_time))}</span>
+              <span class="quota-val">还剩 ${esc(fmtPct(pct))}</span>
+              ${resetSpan(b5.reset_time)}
             </span>
           </div>
           <div class="bar-track"><div class="bar-fill ${quotaBarClass(pct)}" style="width:${pct}%"></div></div>
@@ -167,10 +159,10 @@ function renderPoolBox(title, poolKey, officialPool, fallbackSnap) {
       rows.push(`
         <div class="quota-row">
           <div class="quota-meta">
-            <span class="quota-label">每周池</span>
+            <span class="quota-label">本周额度</span>
             <span>
-              <span class="quota-val">${esc(fmtPct(pct))}</span>
-              <span class="quota-reset"> · ${esc(fmtResetCountdown(bw.reset_time))}</span>
+              <span class="quota-val">还剩 ${esc(fmtPct(pct))}</span>
+              ${resetSpan(bw.reset_time)}
             </span>
           </div>
           <div class="bar-track"><div class="bar-fill ${quotaBarClass(pct)}" style="width:${pct}%"></div></div>
@@ -183,14 +175,14 @@ function renderPoolBox(title, poolKey, officialPool, fallbackSnap) {
     bodyHtml = `
       <div class="quota-row">
         <div class="quota-meta">
-          <span class="quota-label">最新快照</span>
-          <span class="quota-val">${esc(fmtPct(pct))}</span>
+          <span class="quota-label">最近一次</span>
+          <span class="quota-val">还剩 ${esc(fmtPct(pct))}</span>
         </div>
         <div class="bar-track"><div class="bar-fill ${quotaBarClass(pct)}" style="width:${pct}%"></div></div>
       </div>
     `;
   } else {
-    bodyHtml = `<div class="card-sub">暂无官方池子快照（待 agy CLI 自动同步）</div>`;
+    bodyHtml = `<div class="card-sub">暂无官方数据（等 agy CLI 自动同步）</div>`;
   }
 
   return `
@@ -205,15 +197,15 @@ function renderPoolBox(title, poolKey, officialPool, fallbackSnap) {
 
 function renderAccountBadge(acc) {
   if (!acc || !acc.filter_enabled) {
-    return `<span class="pill neutral">全量统计（未绑邮箱过滤）</span>`;
+    return `<span class="pill neutral">未绑定车队邮箱 · 全部计入</span>`;
   }
   if (acc.account_status === "switched_out") {
-    return `<span class="pill warn">已切他号 · 暂停统计</span>`;
+    return `<span class="pill warn">已切到非车队号 · 暂停统计</span>`;
   }
   const dm = fmtModeCn(acc.desktop_mode);
   const cm = fmtModeCn(acc.cli_mode);
   const cls = acc.account_status === "matched" ? "ok" : "neutral";
-  return `<span class="pill ${cls}">桌面:${esc(dm)} / CLI:${esc(cm)}</span>`;
+  return `<span class="pill ${cls}">桌面端 ${esc(dm)} · CLI ${esc(cm)}</span>`;
 }
 
 function render() {
@@ -296,7 +288,7 @@ function render() {
     ? `
       <div class="banner danger">
         <div>
-          <strong>⚠ 超额预警：</strong>${esc((overage.reasons || []).join("；") || "当前消耗占比超出车队均衡阈值")}
+          <strong>⚠ 用量偏高：</strong>${esc((overage.reasons || []).join("；") || "你的用量占比超出了车队约定的均衡范围")}
         </div>
       </div>
     `
@@ -314,10 +306,10 @@ function render() {
           return `
             <div class="quota-row">
               <div class="quota-meta">
-                <span class="quota-label">全车参考预算进度</span>
+                <span class="quota-label">全车已用掉参考预算</span>
                 <span class="quota-val">${esc(fmtPts(curWin.group_total_equivalent_points))} / ${esc(
                   fmtPts(curWin.group_budget_points)
-                )} pt (${esc(fmtPct(usedPct))})</span>
+                )} 点（${esc(fmtPct(usedPct))}）</span>
               </div>
               <div class="bar-track"><div class="bar-fill ${barCls}" style="width:${usedPct}%"></div></div>
             </div>
@@ -340,7 +332,7 @@ function render() {
                     <span class="pool-dot ${md.pool === "third_party" ? "third_party" : "gemini"}"></span>
                     ${esc(md.model)}
                   </span>
-                  <span class="list-val">${esc(fmtPts(pts))} pt · ${esc(md.turns || 0)} 轮</span>
+                  <span class="list-val">${esc(fmtPts(pts))} 点 · ${esc(md.turns || 0)} 轮</span>
                 </div>
                 <div class="bar-track"><div class="bar-fill ${barCls}" style="width:${width}%"></div></div>
               </div>
@@ -360,7 +352,7 @@ function render() {
             );
             const switchedTag =
               s.account_status === "switched_out"
-                ? `<span class="tag-mini">切他号</span>`
+                ? `<span class="tag-mini">非车队号</span>`
                 : "";
             return `
               <div class="list-item">
@@ -373,7 +365,7 @@ function render() {
                     ${s.is_me ? '<span class="tag-me">我</span>' : ""}
                     ${switchedTag}
                   </span>
-                  <span class="list-val">${esc(fmtPts(pts))} pt · ${esc(fmtPct(share))}</span>
+                  <span class="list-val">占 ${esc(fmtPct(share))} · ${esc(fmtPts(pts))} 点</span>
                 </div>
                 <div class="bar-track">
                   <div class="bar-fill ${s.is_me ? "bar-me" : "bar-peer"}" style="width:${
@@ -384,11 +376,11 @@ function render() {
             `;
           })
           .join("")
-      : `<div class="card-sub">暂无全车车位对比数据（服务端升级 V2.2 后展示）</div>`;
+      : `<div class="card-sub">暂无全车对比数据</div>`;
 
   const skippedText =
     Number(acc.records_skipped_total || 0) > 0
-      ? ` · 已跳过非车队 ${acc.records_skipped_total} 条`
+      ? ` · 已跳过非车队号记录 ${acc.records_skipped_total} 条`
       : "";
   const errCountText =
     Number(collector.error_count || 0) > 0 ? ` · 异常 ${collector.error_count} 次` : "";
@@ -404,7 +396,7 @@ function render() {
             )}</span>
             <span class="pill seat">${esc(member.seat_code || "本车位")}</span>
             <span class="pill ${overage.is_overage ? "danger" : "ok"}">${
-              overage.is_overage ? "⚠ 超额预警" : "✓ 用量正常"
+              overage.is_overage ? "⚠ 用量偏高" : "✓ 用量正常"
             }</span>
           </div>
           <div class="actions">
@@ -440,11 +432,11 @@ function render() {
 
       <section class="card">
         <div class="card-head">
-          <span class="card-title">官方实时池子水位</span>
+          <span class="card-title">车队额度还剩多少</span>
           <span class="card-sub">${
             collector.official_quota_last_sync_at
               ? `同步于 ${esc(fmtLocalTime(collector.official_quota_last_sync_at))}`
-              : "由 agy CLI 自动上报"
+              : "官方数据，由 agy CLI 自动同步"
           }</span>
         </div>
         <div class="pools-grid">
@@ -461,59 +453,52 @@ function render() {
       <div class="grid-main">
         <section class="card">
           <div class="card-head">
-            <span class="card-title">我的额度与占比</span>
-            <span class="card-sub">全车累计 ${esc(fmtPts(curWin.group_total_equivalent_points))} pt</span>
+            <span class="card-title">我用了多少</span>
+            <span class="card-sub">全车共 ${esc(fmtPts(curWin.group_total_equivalent_points))} 点</span>
           </div>
           <div class="win-tabs">
             <button class="win-tab ${state.selectedWindow === "rolling_5h" ? "active" : ""}" data-win="rolling_5h">
-              <span class="win-tab-label">近 5h</span>
-              <span class="win-tab-pts">${esc(fmtPts(w5.my_equivalent_points))} pt</span>
-              <span class="win-tab-share">占 ${esc(fmtPct(w5.share_pct))}</span>
+              <span class="win-tab-label">近 5 小时</span>
+              <span class="win-tab-pts">占全车 ${esc(fmtPct(w5.share_pct))}</span>
+              <span class="win-tab-share">约 ${esc(fmtUsdFromPoints(w5.my_equivalent_points))}</span>
             </button>
             <button class="win-tab ${state.selectedWindow === "today" ? "active" : ""}" data-win="today">
-              <span class="win-tab-label">今日</span>
-              <span class="win-tab-pts">${esc(fmtPts(wt.my_equivalent_points))} pt</span>
-              <span class="win-tab-share">占 ${esc(fmtPct(wt.share_pct))}</span>
+              <span class="win-tab-label">今天</span>
+              <span class="win-tab-pts">占全车 ${esc(fmtPct(wt.share_pct))}</span>
+              <span class="win-tab-share">约 ${esc(fmtUsdFromPoints(wt.my_equivalent_points))}</span>
             </button>
             <button class="win-tab ${state.selectedWindow === "rolling_7d" ? "active" : ""}" data-win="rolling_7d">
-              <span class="win-tab-label">近 7d</span>
-              <span class="win-tab-pts">${esc(fmtPts(w7.my_equivalent_points))} pt</span>
-              <span class="win-tab-share">占 ${esc(fmtPct(w7.share_pct))}</span>
+              <span class="win-tab-label">近 7 天</span>
+              <span class="win-tab-pts">占全车 ${esc(fmtPct(w7.share_pct))}</span>
+              <span class="win-tab-share">约 ${esc(fmtUsdFromPoints(w7.my_equivalent_points))}</span>
             </button>
           </div>
           <div class="win-detail">
             <div class="kv-grid">
               <div class="kv-item">
-                <span class="kv-k">我的等效点数</span>
-                <span class="kv-v">${esc(fmtPts(curWin.my_equivalent_points))} pt</span>
-              </div>
-              <div class="kv-item">
-                <span class="kv-k">占全车比例</span>
-                <span class="kv-v">${esc(fmtPct(curWin.share_pct))}</span>
+                <span class="kv-k">我的用量</span>
+                <span class="kv-v">${esc(fmtPts(curWin.my_equivalent_points))} 点（约 ${esc(
+                  fmtUsdFromPoints(curWin.my_equivalent_points)
+                )}）</span>
               </div>
               <div class="kv-item">
                 <span class="kv-k">对话轮次</span>
                 <span class="kv-v">${esc(curWin.my_turns || 0)} 轮</span>
               </div>
-              <div class="kv-item">
-                <span class="kv-k">输入 / 输出</span>
-                <span class="kv-v">${esc(fmtNum(curWin.my_input_tokens))} / ${esc(
-                  fmtNum(curWin.my_output_tokens)
-                )}</span>
-              </div>
             </div>
             ${budgetHtml}
+            <div class="card-sub">${esc(POINTS_HINT)}</div>
           </div>
           <div class="card-head">
-            <span class="card-title">按模型消耗（${esc(curWin.label || "当前窗口")}）</span>
+            <span class="card-title">主要用在哪些模型</span>
           </div>
           <div class="list-block">${modelsHtml}</div>
         </section>
 
         <section class="card">
           <div class="card-head">
-            <span class="card-title">全车车位公平占比</span>
-            <span class="card-sub">${use7dSeats ? "近 7 天" : "近 5 小时"} · 纯脱敏</span>
+            <span class="card-title">全车谁用得多</span>
+            <span class="card-sub">${use7dSeats ? "近 7 天" : "近 5 小时"} · 只显示车位号</span>
           </div>
           <div class="list-block">${seatsHtml}</div>
         </section>
@@ -534,7 +519,7 @@ function render() {
           }
         </div>
         <div class="privacy-note">
-          透明隐私承诺：仅统计模型名与 Token 数字，切号过滤仅在本机做 SHA-256 哈希比对，绝不上传对话正文、私人邮箱或任何凭证。
+          只统计模型名和用量数字，不上传对话内容、邮箱或密码。
         </div>
       </footer>
     </div>

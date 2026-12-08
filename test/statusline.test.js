@@ -143,7 +143,7 @@ test("renderStatusLine handles normal, stdin live quota override, switched_out, 
     noColor: true,
   });
   assert.equal(normal.state, "normal");
-  assert.equal(normal.plain, "🚗 土区·车位1 │ G5h 93% · 周 81% │ 我5h 2022pt(100%) │ 车队号");
+  assert.equal(normal.plain, "🚗 土区·车位1 │ 车队还剩 93%（本周 81%） │ 我占全车 100%（近5h） │ 车队号");
   assert.equal(normal.text, normal.plain);
 
   // Colored output contains ANSI escape codes and strips cleanly to the same plain text
@@ -161,7 +161,7 @@ test("renderStatusLine handles normal, stdin live quota override, switched_out, 
     noColor: true,
   });
   assert.equal(switched.state, "switched_out");
-  assert.equal(switched.plain, "🚗 土区·车位1 │ 已切他号(暂停统计)");
+  assert.equal(switched.plain, "🚗 土区·车位1 │ 已切到非车队号（暂停统计）");
 
   // 3. Overage warning
   const over = renderStatusLine({
@@ -170,7 +170,7 @@ test("renderStatusLine handles normal, stdin live quota override, switched_out, 
   });
   assert.equal(over.state, "overage");
   assert.ok(over.plain.includes("⚠超额"));
-  assert.ok(over.plain.includes("我5h 2022pt(48%)"));
+  assert.ok(over.plain.includes("我占全车 48%（近5h）"));
 
   // 4. Narrow terminal adaptation (must NEVER exceed terminal_width columns)
   for (const w of [58, 42, 28, 18]) {
@@ -198,8 +198,8 @@ test("renderStatusLine handles normal, stdin live quota override, switched_out, 
     noColor: true,
   });
   assert.equal(noCacheWithQuota.state, "unsynced");
-  assert.ok(noCacheWithQuota.plain.includes("G5h 88%"));
-  assert.ok(noCacheWithQuota.plain.includes("周 77%"));
+  assert.ok(noCacheWithQuota.plain.includes("车队还剩 88%"));
+  assert.ok(noCacheWithQuota.plain.includes("本周 77%"));
   assert.ok(noCacheWithQuota.plain.includes("待同步"));
 
   // 6. No cache + empty stdin
@@ -243,8 +243,8 @@ test("CLI statusline subcommand handles malformed stdin, --json, --no-color, and
     });
     assert.equal(res1.code, 0, `stderr=${res1.stderr}`);
     assert.ok(res1.stdout.includes("🚗 土区·车位1"));
-    assert.ok(res1.stdout.includes("G5h 95%"));
-    assert.ok(res1.stdout.includes("我5h 512pt(25%)"));
+    assert.ok(res1.stdout.includes("车队还剩 95%"));
+    assert.ok(res1.stdout.includes("我占全车 25%"));
     assert.ok(!res1.stdout.includes("very.private.user@example.com"));
     assert.equal(res1.stdout.trim().split("\n").length, 1, "statusline must print a single line");
 

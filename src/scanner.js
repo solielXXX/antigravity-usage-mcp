@@ -653,12 +653,59 @@ function readIncrementalJsonlFile(filePath, savedOffset, initialLastModel) {
   return { newOffset, lastModel, parsedRecords };
 }
 
+const BASELINE_TAIL_BYTES = 256 * 1024;
+
+/**
+ * Find where a pre-existing file's history ends: just after its last complete line.
+ * Also recovers the most recent model name from the tail so later records without
+ * an explicit `model` field are still priced correctly.
+ */
+export function findBaselinePosition(filePath, fileSize) {
+  if (fileSize <= 0) return { offset: 0, lastModel: null };
+  const readLen = Math.min(fileSize, BASELINE_TAIL_BYTES);
+  const start = fileSize - readLen;
+  const buf = Buffer.allocUnsafe(readLen);
+  const fd = fs.openSync(filePath, "r");
+  let n = 0;
+  try {
+    while (n < readLen) {
+      const r = fs.readSync(fd, buf, n, readLen - n, start + n);
+      if (r <= 0) break;
+      n += r;
+    }
+  } finally {
+    fs.closeSync(fd);
+  }
+  const tail = buf.subarray(0, n);
+  const lastNl = tail.lastIndexOf(0x0a);
+  if (lastNl === -1) {
+    // Whole file is a single unfinished line: read it once it is completed.
+    // Huge file with no newline in its tail: treat everything as history.
+    return { offset: start === 0 ? 0 : fileSize, lastModel: null };
+  }
+
+  let lastModel = null;
+  const lines = tail.subarray(0, lastNl).toString("utf8").split("\n");
+  for (let i = lines.length - 1; i >= 0 && !lastModel; i -= 1) {
+    const line = lines[i].trim();
+    if (!line) continue;
+    try {
+      const obj = JSON.parse(line);
+      if (obj && typeof obj === "object" && !Array.isArray(obj)) lastModel = extractModelName(obj);
+    } catch {
+      // first line of the tail window may be cut in half; ignore
+    }
+  }
+  return { offset: start + lastNl + 1, lastModel };
+}
+
 export function scanIncremental({
   logDirs,
   stateFile,
   fromBeginning = false,
   accountFilter = null,
   homeDir = os.homedir(),
+  baselineIfFresh = false,
 }) {
   const loadedState = loadStateFile(stateFile);
   const state = fromBeginning
@@ -669,13 +716,43 @@ export function scanIncremental({
       }
     : structuredClone(loadedState);
   if (!state.files || typeof state.files !== "object") state.files = {};
+  // An in-flight upload batch belongs to the reporter, never to a scan result.
+  delete state.pending_batch;
 
   const { selected, entries, skipped } = discoverJsonlFiles(logDirs, homeDir);
   const parsedRecords = [];
   let filesWithNewBytes = 0;
   let recordsSkippedOtherAccount = 0;
+  let filesBaselined = 0;
+
+  // First run ever (no offsets saved yet): mark everything already on disk as history,
+  // so installing the plugin never uploads usage from before the install.
+  // States written by older versions already have offsets: keep them, just stamp baseline_at.
+  let baselineThisRun = false;
+  if (baselineIfFresh && !fromBeginning && !state.baseline_at) {
+    baselineThisRun = Object.keys(state.files).length === 0;
+    state.baseline_at = utcNowIso();
+  }
 
   for (const fileEntry of entries) {
+    if (baselineThisRun) {
+      try {
+        const st = fs.statSync(fileEntry.path);
+        const pos = findBaselinePosition(fileEntry.path, st.size);
+        state.files[fileEntry.path] = {
+          offset: pos.offset,
+          inode: typeof st.ino === "number" && st.ino > 0 ? st.ino : null,
+          last_model: pos.lastModel,
+          surface: fileEntry.surface,
+          updated_at: utcNowIso(),
+        };
+        filesBaselined += 1;
+      } catch {
+        // unreadable file: it will be picked up from offset 0 on a later run
+      }
+      continue;
+    }
+
     const filePath = fileEntry.path;
     const surface = fileEntry.surface;
     let st;
@@ -788,6 +865,7 @@ export function scanIncremental({
     files_discovered: selected.length,
     files_skipped_mirrors: skipped,
     files_with_new_bytes: filesWithNewBytes,
+    files_baselined: filesBaselined,
     raw_records_parsed: parsedRecords.length,
     records_skipped_other_account: recordsSkippedOtherAccount,
     aggregated_buckets: aggregated.length,
