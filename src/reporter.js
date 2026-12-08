@@ -27,13 +27,15 @@ import {
   parseBoolEnv,
 } from "./quota-sync.js";
 import {
-  POINTS_HINT,
+  POOL_LABELS,
+  QUOTA_SHARE_HINT,
   fmtAccountModeCn,
   fmtPctInt,
-  fmtPoints,
+  fmtQuotaPct,
   fmtRemaining,
   fmtShare,
-  fmtUsdFromPoints,
+  isQuotaShareLive,
+  quotaShareLevel,
 } from "./display-format.js";
 import {
   buildCachePatchFromMyUsage,
@@ -182,10 +184,32 @@ export class UsageReporterService {
     this.totalRecordsSkippedOtherAccount = 0;
     this.lastRunSkippedOtherAccount = 0;
     this.totalEquivalentPoints = 0;
+    this._lastShareRefreshMs = 0;
   }
 
   isRunning() {
     return this._running;
+  }
+
+  async _refreshQuotaShareCacheIfDue() {
+    const intervalMs = Math.max(0, Number(this.config.shareRefreshSeconds ?? 300)) * 1000;
+    if (!intervalMs || !this.config.apiToken || !this.config.statusCacheFile) return;
+    if (Date.now() - this._lastShareRefreshMs < intervalMs) return;
+    this._lastShareRefreshMs = Date.now();
+    try {
+      const tzOffset = -new Date().getTimezoneOffset();
+      const data = await fetchJson(
+        `${this.config.serverUrl}/api/my-usage?tz_offset_minutes=${tzOffset}`,
+        { method: "GET", headers: { "X-API-Token": this.config.apiToken } },
+        this.config.timeoutMs
+      );
+      const patch = buildCachePatchFromMyUsage(data, null);
+      // Account fields come from the local tracker, not from this background refresh.
+      delete patch.account_status;
+      this._updateStatusCacheSafe(patch);
+    } catch {
+      // Best effort: the next cycle tries again.
+    }
   }
 
   _updateStatusCacheSafe(patch) {
@@ -650,6 +674,8 @@ export class UsageReporterService {
     let quotaSyncRes;
     if (waitForQuotaSync) {
       quotaSyncRes = await quotaPromise;
+      // Keep the status line's "我用了总额度 X%" fresh without the user asking.
+      await this._refreshQuotaShareCacheIfDue();
     } else {
       quotaPromise.catch(() => {});
       quotaSyncRes = { ok: true, synced: false, status: "triggered_async" };
@@ -682,7 +708,7 @@ export class UsageReporterService {
       } else if (!syncRes.ok) {
         syncNote = `本地增量同步失败（${syncRes.error}），以下为服务端已有数据`;
       } else if (syncRes.reported) {
-        syncNote = `已先同步本地新增 ${syncRes.raw_records_parsed} 条记录（约 ${fmtPoints(syncRes.estimated_equivalent_points)} 点）${
+        syncNote = `已先同步本地新增 ${syncRes.raw_records_parsed} 条记录${
           skippedThisRun > 0 ? `，已跳过非车队号记录 ${skippedThisRun} 条` : ""
         }`;
       } else {
@@ -719,6 +745,7 @@ export class UsageReporterService {
     };
 
     this._updateStatusCacheSafe(buildCachePatchFromMyUsage(data, localMeta));
+    this._lastShareRefreshMs = Date.now();
 
     return { data, syncNote, localMeta };
   }
@@ -772,6 +799,7 @@ export function formatMyUsageChineseReport(data, syncNote = null, localMeta = nu
   lines.push(
     `【${g.name || "家庭组"} · ${m.seat_code || "本车位"}】${over.is_overage ? "⚠ 用量偏高" : "✓ 用量正常"}`
   );
+  const headerIndex = lines.length - 1;
   if (over.is_overage && Array.isArray(over.reasons) && over.reasons.length > 0) {
     lines.push(`原因：${over.reasons.join("；")}`);
   }
@@ -803,31 +831,65 @@ export function formatMyUsageChineseReport(data, syncNote = null, localMeta = nu
   }
   lines.push("");
 
-  // 2. How much I used, as a share of the whole car
-  lines.push("我的用量：");
-  for (const [key, label] of [
-    ["rolling_5h", "近 5 小时"],
-    ["today", "今天"],
-    ["rolling_7d", "近 7 天"],
-  ]) {
-    const w = wins[key] || {};
-    lines.push(
-      `  ${label}：占全车 ${fmtShare(w.share_pct)}，${fmtPoints(w.my_equivalent_points)} 点（约 ${fmtUsdFromPoints(
-        w.my_equivalent_points
-      )}）`
-    );
+  // 2. How much of the car's total quota I used, against my fair share
+  const qs = data.quota_share;
+  const shareLines = [];
+  let overFair = false;
+  if (qs && qs.pools) {
+    const fair = Number(qs.fair_share_pct || 0);
+    for (const pool of ["gemini", "third_party"]) {
+      const p = qs.pools[pool] || {};
+      const parts = [];
+      for (const [win, label] of [
+        ["weekly", "本周"],
+        ["5h", "这 5 小时"],
+      ]) {
+        const e = p[win];
+        if (isQuotaShareLive(e)) {
+          const level = quotaShareLevel(e.my_used_pct, fair);
+          if (level === "over") overFair = true;
+          const tag = level === "over" ? "（超出份额）" : level === "near" ? "（接近份额）" : "";
+          parts.push(`${label} ${fmtQuotaPct(e.my_used_pct)}${tag}`);
+        } else if (e && e.status === "reset") {
+          parts.push(`${label}刚重置`);
+        }
+      }
+      if (parts.length) shareLines.push(`  ${POOL_LABELS[pool]}：${parts.join("，")}`);
+      const unattributed = Number(p.weekly?.unattributed_pct || 0);
+      if (unattributed > 0) {
+        shareLines.push(`  （${POOL_LABELS[pool]} 本周另有 ${fmtQuotaPct(unattributed)} 用量没有任何车位上报）`);
+      }
+    }
+    if (shareLines.length) {
+      const seatLimit = Number(qs.seat_limit || 0);
+      lines.push(
+        `我用了多少（占全车总额度${fair > 0 ? `，${seatLimit ? `${seatLimit} 人车` : ""}每人份额 ${fmtQuotaPct(fair)}` : ""}）：`
+      );
+      lines.push(...shareLines);
+    }
+  }
+  if (!shareLines.length) {
+    // Older server without quota_share, or no official numbers yet.
+    lines.push("我用了多少（占全车用量）：");
+    for (const [key, label] of [
+      ["rolling_5h", "近 5 小时"],
+      ["today", "今天"],
+      ["rolling_7d", "近 7 天"],
+    ]) {
+      lines.push(`  ${label}：${fmtShare(wins[key]?.share_pct)}`);
+    }
   }
   const models5h = Array.isArray(wins.rolling_5h?.my_models) ? wins.rolling_5h.my_models : [];
   if (models5h.length > 0) {
     lines.push(
       `  近 5 小时主要用在：${models5h
         .slice(0, 3)
-        .map((md) => `${md.model} ${fmtPoints(md.equivalent_points)} 点`)
+        .map((md) => `${md.model} ${fmtShare(md.share_pct)}`)
         .join("、")}`
     );
   }
   lines.push("");
-  lines.push(POINTS_HINT);
+  if (shareLines.length) lines.push(QUOTA_SHARE_HINT);
 
   // 3. Small print
   if (localMeta) {
@@ -853,6 +915,9 @@ export function formatMyUsageChineseReport(data, syncNote = null, localMeta = nu
   const board = g.share_url || g.share_path;
   if (board) lines.push(`全车明细看板：${board}`);
   if (syncNote) lines.push(`同步：${syncNote}`);
+  if (overFair && !over.is_overage) {
+    lines[headerIndex] = lines[headerIndex].replace("✓ 用量正常", "⚠ 超出每人份额");
+  }
   return lines.join("\n");
 }
 
@@ -864,6 +929,7 @@ function normalizeWindowStruct(win, defaultLabel) {
         pool: md.pool === "third_party" ? "third_party" : "gemini",
         equivalent_points: Number(md.equivalent_points || 0),
         turns: Number(md.turns || 0),
+        share_pct: Number(md.share_pct || 0),
       }))
     : [];
   return {
@@ -881,6 +947,40 @@ function normalizeWindowStruct(win, defaultLabel) {
     group_budget_used_pct: w.group_budget_used_pct != null ? Number(w.group_budget_used_pct) : null,
     overage: Boolean(w.overage),
   };
+}
+
+function sanitizeQuotaShareForPanel(qs) {
+  if (!qs || typeof qs !== "object" || !qs.pools) return null;
+  const n = (v) => (v === null || v === undefined || !Number.isFinite(Number(v)) ? null : Number(v));
+  const out = {
+    seat_limit: n(qs.seat_limit),
+    fair_share_pct: n(qs.fair_share_pct),
+    pools: {},
+  };
+  for (const pool of ["gemini", "third_party"]) {
+    out.pools[pool] = {};
+    for (const win of ["5h", "weekly"]) {
+      const e = qs.pools?.[pool]?.[win];
+      out.pools[pool][win] = e
+        ? {
+            status: String(e.status || "no_data"),
+            window_start: e.window_start || null,
+            reset_time: e.reset_time || null,
+            official_used_pct: n(e.official_used_pct),
+            my_used_pct: n(e.my_used_pct),
+            unattributed_pct: n(e.unattributed_pct) || 0,
+            seats: Array.isArray(e.seats)
+              ? e.seats.map((s) => ({
+                  seat_code: String(s.seat_code || ""),
+                  is_me: Boolean(s.is_me),
+                  used_pct: Number(s.used_pct || 0),
+                }))
+              : [],
+          }
+        : null;
+    }
+  }
+  return out;
 }
 
 /**
@@ -939,6 +1039,7 @@ export function buildDashboardStructuredContent(data, syncNote = null, localMeta
       rolling_7d: normalizeWindowStruct(data?.windows?.rolling_7d, "近 7 天"),
     },
     group_seats: seats,
+    quota_share: sanitizeQuotaShareForPanel(data?.quota_share),
     official_pools: {
       gemini: {
         "5h": official?.gemini?.["5h"] || null,

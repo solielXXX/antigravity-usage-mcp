@@ -130,6 +130,37 @@ export function readStatusCache(cachePath) {
   }
 }
 
+/**
+ * Keep only what the status line needs from the server's `quota_share`
+ * (my own percentages, never other seats).
+ */
+export function sanitizeQuotaShare(qs) {
+  if (!qs || typeof qs !== "object" || !qs.pools || typeof qs.pools !== "object") return null;
+  const n = (v) => (v === null || v === undefined || !Number.isFinite(Number(v)) ? null : Math.round(Number(v) * 100) / 100);
+  const out = {
+    fair_share_pct: n(qs.fair_share_pct),
+    seat_limit: Number.isFinite(Number(qs.seat_limit)) ? Number(qs.seat_limit) : null,
+    pools: {},
+  };
+  for (const pool of ["gemini", "third_party"]) {
+    const wins = qs.pools[pool] || {};
+    out.pools[pool] = {};
+    for (const win of ["5h", "weekly"]) {
+      const e = wins[win];
+      out.pools[pool][win] =
+        e && typeof e === "object"
+          ? {
+              status: ["ok", "reset", "no_data"].includes(e.status) ? e.status : "no_data",
+              my_used_pct: n(e.my_used_pct),
+              official_used_pct: n(e.official_used_pct),
+              reset_time: typeof e.reset_time === "string" ? e.reset_time : null,
+            }
+          : null;
+    }
+  }
+  return out;
+}
+
 export function buildCachePatchFromMyUsage(data, localMeta = null) {
   if (!data || typeof data !== "object") return {};
   const g = data.group || {};
@@ -149,6 +180,11 @@ export function buildCachePatchFromMyUsage(data, localMeta = null) {
       : 0,
     overage: Boolean(over.is_overage),
   };
+
+  const quotaShare = sanitizeQuotaShare(data.quota_share);
+  if (quotaShare) {
+    patch.quota_share = quotaShare;
+  }
 
   const sanitizedOfficial = sanitizeOfficialLatest(official);
   if (sanitizedOfficial) {
@@ -210,6 +246,10 @@ export function writeStatusCache(cachePath, patch = {}, now = new Date()) {
       ? patch.cli_mode
       : (VALID_MODES.has(prev.cli_mode) ? prev.cli_mode : "unknown"),
     official_latest: mergeOfficialLatest(prev.official_latest, patch.official_latest),
+    quota_share:
+      patch.quota_share !== undefined
+        ? sanitizeQuotaShare(patch.quota_share)
+        : sanitizeQuotaShare(prev.quota_share),
   };
 
   const dir = path.dirname(cachePath);

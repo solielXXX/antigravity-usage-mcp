@@ -7,6 +7,7 @@
  */
 
 import { readStatusCache, resolveStatusCachePath } from "./status-cache.js";
+import { fmtQuotaPct, pickMyQuotaShare, quotaShareLevel } from "./display-format.js";
 
 const ANSI = {
   reset: "\x1b[0m",
@@ -199,13 +200,14 @@ function formatQuotaPart(q, { compact = false, useColor = true } = {}) {
 /**
  * Render a single-line status bar string from parsed stdin payload + local status cache.
  *
- *   🚗 美区1号车·车位1 │ 车队还剩 93%（本周 81%）│ 我占全车 23%（近5h）│ 车队号
+ *   🚗 美区1号车·车位1 │ 车队还剩 93%（本周 81%）│ 我用了总额度 本周 12% · 5h 3%（每人 20%）│ 车队号
  */
 export function renderStatusLine({
   stdinData = null,
   cacheData = null,
   noColor = false,
   terminalWidth = null,
+  now = new Date(),
 } = {}) {
   const useColor = !noColor;
   const width =
@@ -273,14 +275,40 @@ export function renderStatusLine({
   const quotaFull = formatQuotaPart(mergedQuota, { compact: false, useColor });
   const quotaCompact = formatQuotaPart(mergedQuota, { compact: true, useColor });
 
-  // "My share of the whole car in the last 5 hours" — one percentage, no points.
-  const hasMyUsage =
-    cache.share_pct_5h !== null && cache.share_pct_5h !== undefined && Number.isFinite(Number(cache.share_pct_5h));
-  const shareText = hasMyUsage ? fmtPctCompact(cache.share_pct_5h) : "";
-  const shareColor = isOverage ? ANSI.yellow : ANSI.bold;
-  const myFull = hasMyUsage ? `我占全车 ${colorize(shareText, shareColor, useColor)}（近5h）` : "";
-  const myShort = hasMyUsage ? `我占 ${colorize(shareText, shareColor, useColor)}` : "";
-  const myTiny = hasMyUsage ? `我 ${colorize(shareText, shareColor, useColor)}` : "";
+  // How much of the car's total official quota I used, against my fair share
+  // ("我本周 12%/20%"). Old servers that send no quota_share fall back to "my share of the car's usage".
+  const mine = pickMyQuotaShare(cache.quota_share, now);
+  let myFull = "";
+  let myShort = "";
+  let myTiny = "";
+  if (mine) {
+    const fair = mine.fair;
+    const poolPrefix = mine.pool === "gemini" ? "" : `${mine.label} `;
+    const colored = (entry) => {
+      const level = quotaShareLevel(entry.my_used_pct, fair);
+      const code = level === "over" ? `${ANSI.bold}${ANSI.red}` : level === "near" ? ANSI.yellow : ANSI.bold;
+      return colorize(fmtQuotaPct(entry.my_used_pct), code, useColor);
+    };
+    const fairText = fair > 0 ? fmtQuotaPct(fair) : "";
+    const main = mine.weekly || mine.fiveH;
+    const mainLabel = mine.weekly ? "本周" : "5h";
+    const parts = [];
+    if (mine.weekly) parts.push(`本周 ${colored(mine.weekly)}`);
+    if (mine.fiveH) parts.push(`5h ${colored(mine.fiveH)}`);
+    myFull = `我用了${poolPrefix}总额度 ${parts.join(" · ")}${fairText ? `（每人 ${fairText}）` : ""}`;
+    myShort = `我${mainLabel} ${colored(main)}${fairText ? `/${fairText}` : ""}`;
+    myTiny = `我 ${colored(main)}`;
+  } else if (
+    !cache.quota_share &&
+    cache.share_pct_5h !== null &&
+    cache.share_pct_5h !== undefined &&
+    Number.isFinite(Number(cache.share_pct_5h))
+  ) {
+    const shareText = colorize(fmtPctCompact(cache.share_pct_5h), isOverage ? ANSI.yellow : ANSI.bold, useColor);
+    myFull = `我占全车 ${shareText}（近5h）`;
+    myShort = `我占 ${shareText}`;
+    myTiny = `我 ${shareText}`;
+  }
 
   const accTag = cache.account_status === "matched" ? colorize("车队号", ANSI.green, useColor) : "";
 

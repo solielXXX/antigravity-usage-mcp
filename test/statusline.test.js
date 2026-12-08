@@ -269,3 +269,53 @@ test("CLI statusline subcommand handles malformed stdin, --json, --no-color, and
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test("status line shows my share of the total quota against the fair share", async () => {
+  const { renderStatusLine } = await import("../src/statusline.js");
+  const { formatMyUsageChineseReport } = await import("../src/reporter.js");
+  const now = new Date("2026-12-08T10:00:00Z");
+  const quotaShare = {
+    fair_share_pct: 20,
+    seat_limit: 5,
+    pools: {
+      gemini: {
+        "5h": { status: "ok", my_used_pct: 0.35, official_used_pct: 0.35, reset_time: "2026-12-08T12:03:02Z" },
+        weekly: { status: "ok", my_used_pct: 23.4, official_used_pct: 40, reset_time: "2026-12-13T05:11:56Z" },
+      },
+      third_party: { "5h": null, weekly: null },
+    },
+  };
+  const cache = {
+    group_name: "土区",
+    seat_code: "车位1",
+    my_points_5h: 5753.65,
+    share_pct_5h: 100,
+    account_status: "matched",
+    quota_share: quotaShare,
+  };
+
+  const wide = renderStatusLine({ cacheData: cache, noColor: true, now });
+  assert.ok(wide.plain.includes("我用了总额度 本周 23.4% · 5h 0.4%（每人 20%）"), wide.plain);
+  assert.ok(!wide.plain.includes("100%（近5h）"));
+  const narrow = renderStatusLine({ cacheData: cache, noColor: true, now, terminalWidth: 40 });
+  assert.ok(narrow.plain.includes("我本周 23.4%/20%"), narrow.plain);
+
+  // Over the fair share is highlighted in red.
+  const colored = renderStatusLine({ cacheData: cache, now });
+  assert.ok(colored.text.includes("\x1b[1m\x1b[31m23.4%"), JSON.stringify(colored.text));
+
+  // Once the official window has reset, the stale number is not shown.
+  const later = renderStatusLine({ cacheData: cache, noColor: true, now: new Date("2026-12-14T00:00:00Z") });
+  assert.ok(!later.plain.includes("23.4%"), later.plain);
+  assert.ok(!later.plain.includes("我占全车"), later.plain);
+
+  const report = formatMyUsageChineseReport({
+    member: { seat_code: "车位1" },
+    group: { name: "土区" },
+    overage: { is_overage: false },
+    windows: {},
+    quota_share: quotaShare,
+  });
+  assert.ok(report.startsWith("【土区 · 车位1】⚠ 超出每人份额"), report);
+  assert.ok(report.includes("本周 23.4%（超出份额）"), report);
+});

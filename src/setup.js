@@ -24,7 +24,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { CLIENT_VERSION } from "./reporter.js";
 import { expandHome } from "./scanner.js";
-import { POINTS_HINT, fmtPoints, fmtShare, fmtUsdFromPoints } from "./display-format.js";
+import { QUOTA_SHARE_HINT, fmtQuotaPct, fmtShare, pickMyQuotaShare } from "./display-format.js";
 import {
   buildCachePatchFromMyUsage,
   getDefaultStatusCachePath,
@@ -828,8 +828,6 @@ export function formatSetupOutput(result) {
     const m = data.member || {};
     const g = data.group || {};
     const w5 = data.windows?.rolling_5h || {};
-    const wt = data.windows?.today || {};
-    const w7 = data.windows?.rolling_7d || {};
     const over = data.overage || {};
 
     lines.push("连通性验证：✓ 连接成功，Token 有效！");
@@ -838,12 +836,20 @@ export function formatSetupOutput(result) {
         m.expires_at ? `（到期日：${m.expires_at}）` : ""
       }`
     );
-    lines.push(
-      `你的用量：近 5 小时占全车 ${fmtShare(w5.share_pct)}（${fmtPoints(w5.my_equivalent_points)} 点）| 今天 ${fmtPoints(
-        wt.my_equivalent_points
-      )} 点 | 近 7 天 ${fmtPoints(w7.my_equivalent_points)} 点（约 ${fmtUsdFromPoints(w7.my_equivalent_points)}）`
-    );
-    lines.push(POINTS_HINT);
+    const mine = pickMyQuotaShare(data.quota_share);
+    if (mine) {
+      const parts = [];
+      if (mine.weekly) parts.push(`本周 ${fmtQuotaPct(mine.weekly.my_used_pct)}`);
+      if (mine.fiveH) parts.push(`这 5 小时 ${fmtQuotaPct(mine.fiveH.my_used_pct)}`);
+      lines.push(
+        `你用了${mine.pool === "gemini" ? "" : ` ${mine.label} `}总额度：${parts.join("，")}${
+          mine.fair > 0 ? `（每人份额 ${fmtQuotaPct(mine.fair)}）` : ""
+        }`
+      );
+      lines.push(QUOTA_SHARE_HINT);
+    } else {
+      lines.push(`你的用量：近 5 小时占全车用量 ${fmtShare(w5.share_pct)}`);
+    }
     lines.push(`当前状态：${over.is_overage ? `⚠ 用量偏高（${(over.reasons || []).join("；")}）` : "✓ 用量正常"}`);
     if (result.statusCacheSeeded) {
       lines.push(`CLI 状态缓存：✓ 已预热（${result.statusCachePath}），打开 agy CLI 即刻生效`);
