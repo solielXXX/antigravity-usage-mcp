@@ -5,11 +5,14 @@ import {
   applyHostStyleVariables,
 } from "@modelcontextprotocol/ext-apps";
 import {
-  POINTS_HINT,
+  POOL_LABELS,
+  QUOTA_SHARE_HINT,
   fmtAccountModeCn,
-  fmtPoints,
+  fmtQuotaPct,
   fmtResetLocal,
-  fmtUsdFromPoints,
+  isQuotaShareLive,
+  pickMyQuotaShare,
+  quotaShareLevel,
 } from "../src/display-format.js";
 
 const AUTO_REFRESH_SECONDS = 60;
@@ -20,7 +23,7 @@ const state = {
   loading: true,
   refreshing: false,
   error: null,
-  selectedWindow: "rolling_5h", // "rolling_5h" | "today" | "rolling_7d"
+  selectedWindow: "weekly", // official window: "weekly" | "5h"
   autoRefreshEnabled: true,
   countdownSec: AUTO_REFRESH_SECONDS,
   hasReceivedToolResult: false,
@@ -41,10 +44,6 @@ function esc(val) {
     .replace(/>/g, "&gt;")
     .replace(/"/g, "&quot;")
     .replace(/'/g, "&#39;");
-}
-
-function fmtPts(n) {
-  return fmtPoints(n);
 }
 
 function fmtPct(n) {
@@ -265,19 +264,18 @@ function render() {
   const w5 = wins.rolling_5h || {};
   const wt = wins.today || {};
   const w7 = wins.rolling_7d || {};
-  const curWin =
-    state.selectedWindow === "today"
-      ? wt
-      : state.selectedWindow === "rolling_7d"
-        ? w7
-        : w5;
+  const selWin = state.selectedWindow === "5h" ? "5h" : "weekly";
+  const selWinLabel = selWin === "5h" ? "这 5 小时" : "本周";
+  const curWin = selWin === "5h" ? w5 : w7;
 
   const official = snap.official_pools || {};
   const seats = Array.isArray(snap.group_seats) ? snap.group_seats : [];
-  const use7dSeats = state.selectedWindow === "rolling_7d";
+  const qs = snap.quota_share && snap.quota_share.pools ? snap.quota_share : null;
+  const fair = Number(qs?.fair_share_pct || 0);
+  const picked = pickMyQuotaShare(qs);
+  const seatPool = picked ? picked.pool : "gemini";
 
   const models = Array.isArray(curWin.my_models) ? curWin.my_models : [];
-  const maxModelPts = models.reduce((m, item) => Math.max(m, Number(item.equivalent_points || 0)), 0) || 1;
 
   const canOpenLink = Boolean(state.hostCaps?.openLinks) && isHttpUrl(group.share_url);
   const autoLabel = state.autoRefreshEnabled
@@ -298,32 +296,82 @@ function render() {
     ? `<div class="banner warning"><span>刷新提示：${esc(state.error)}</span></div>`
     : "";
 
-  const budgetHtml =
-    curWin.group_budget_points != null && Number(curWin.group_budget_points) > 0
-      ? (() => {
-          const usedPct = Math.max(0, Math.min(100, Number(curWin.group_budget_used_pct || 0)));
-          const barCls = usedPct >= 85 ? "bar-low" : usedPct >= 60 ? "bar-mid" : "bar-gemini";
-          return `
+  // Bars are scaled so the fair-share line sits at the same place for everyone.
+  const shareBar = (used, cls) => {
+    const scale = Math.max(fair * 1.5, Number(used || 0), 1);
+    const width = Math.min(100, (Number(used || 0) / scale) * 100);
+    const fairLeft = fair > 0 ? Math.min(100, (fair / scale) * 100) : null;
+    const level = quotaShareLevel(used, fair);
+    const fillCls = level === "over" ? "bar-low" : level === "near" ? "bar-mid" : cls;
+    return `
+      <div class="bar-track" style="position:relative">
+        <div class="bar-fill ${fillCls}" style="width:${used > 0 ? Math.max(2, width) : 0}%"></div>
+        ${
+          fairLeft !== null
+            ? `<div title="每人份额 ${esc(fmtQuotaPct(fair))}" style="position:absolute;top:-3px;bottom:-3px;left:${fairLeft}%;width:2px;background:currentColor;opacity:.45"></div>`
+            : ""
+        }
+      </div>`;
+  };
+
+  let myShareHtml = "";
+  let overFair = false;
+  if (qs) {
+    const rows = [];
+    for (const pool of ["gemini", "third_party"]) {
+      const p = qs.pools[pool] || {};
+      for (const [win, label] of [
+        ["weekly", "本周"],
+        ["5h", "这 5 小时"],
+      ]) {
+        const e = p[win];
+        if (!e || e.status === "no_data") continue;
+        if (!isQuotaShareLive(e)) {
+          rows.push(`
             <div class="quota-row">
               <div class="quota-meta">
-                <span class="quota-label">全车已用掉参考预算</span>
-                <span class="quota-val">${esc(fmtPts(curWin.group_total_equivalent_points))} / ${esc(
-                  fmtPts(curWin.group_budget_points)
-                )} 点（${esc(fmtPct(usedPct))}）</span>
+                <span class="quota-label">${esc(POOL_LABELS[pool])} · ${label}</span>
+                <span class="quota-val">刚重置，等下一次同步</span>
               </div>
-              <div class="bar-track"><div class="bar-fill ${barCls}" style="width:${usedPct}%"></div></div>
+            </div>`);
+          continue;
+        }
+        const level = quotaShareLevel(e.my_used_pct, fair);
+        if (level === "over") overFair = true;
+        const tag = level === "over" ? " · 超出份额" : level === "near" ? " · 接近份额" : "";
+        rows.push(`
+          <div class="quota-row">
+            <div class="quota-meta">
+              <span class="quota-label">${esc(POOL_LABELS[pool])} · ${label}</span>
+              <span class="quota-val">${esc(fmtQuotaPct(e.my_used_pct))}${esc(tag)}${resetSpan(e.reset_time)}</span>
             </div>
-          `;
-        })()
-      : "";
+            ${shareBar(e.my_used_pct, pool === "third_party" ? "bar-3p" : "bar-me")}
+            <div class="card-sub">全车已用 ${esc(fmtQuotaPct(e.official_used_pct))}${
+              Number(e.unattributed_pct || 0) > 0
+                ? `，其中 ${esc(fmtQuotaPct(e.unattributed_pct))} 没有车位上报`
+                : ""
+            }</div>
+          </div>`);
+      }
+    }
+    myShareHtml = rows.length
+      ? rows.join("")
+      : `<div class="card-sub">还没有官方额度数据（等 agy CLI 自动同步）</div>`;
+  } else {
+    myShareHtml = `
+      <div class="kv-grid">
+        <div class="kv-item"><span class="kv-k">近 5 小时占全车用量</span><span class="kv-v">${esc(fmtQuotaPct(w5.share_pct))}</span></div>
+        <div class="kv-item"><span class="kv-k">近 7 天占全车用量</span><span class="kv-v">${esc(fmtQuotaPct(w7.share_pct))}</span></div>
+      </div>
+      <div class="card-sub">服务端版本较旧，暂时无法换算成占总额度的比例。</div>`;
+  }
 
   const modelsHtml =
     models.length > 0
       ? models
           .slice(0, 6)
           .map((md) => {
-            const pts = Number(md.equivalent_points || 0);
-            const width = Math.max(4, Math.min(100, Math.round((pts / maxModelPts) * 100)));
+            const share = Math.max(0, Math.min(100, Number(md.share_pct || 0)));
             const barCls = md.pool === "third_party" ? "bar-3p" : "bar-gemini";
             return `
               <div class="list-item">
@@ -332,51 +380,69 @@ function render() {
                     <span class="pool-dot ${md.pool === "third_party" ? "third_party" : "gemini"}"></span>
                     ${esc(md.model)}
                   </span>
-                  <span class="list-val">${esc(fmtPts(pts))} 点 · ${esc(md.turns || 0)} 轮</span>
+                  <span class="list-val">${esc(fmtQuotaPct(share))} · ${esc(md.turns || 0)} 轮</span>
                 </div>
-                <div class="bar-track"><div class="bar-fill ${barCls}" style="width:${width}%"></div></div>
+                <div class="bar-track"><div class="bar-fill ${barCls}" style="width:${share > 0 ? Math.max(3, share) : 0}%"></div></div>
               </div>
             `;
           })
           .join("")
-      : `<div class="card-sub">当前窗口暂无个人消耗记录</div>`;
+      : `<div class="card-sub">这段时间你没有用过</div>`;
 
-  const seatsHtml =
-    seats.length > 0
-      ? seats
-          .map((s) => {
-            const pts = use7dSeats ? Number(s.points_7d || 0) : Number(s.points_5h || 0);
-            const share = Math.max(
-              0,
-              Math.min(100, Number(use7dSeats ? s.share_pct_7d || 0 : s.share_pct_5h || 0))
-            );
-            const switchedTag =
-              s.account_status === "switched_out"
-                ? `<span class="tag-mini">非车队号</span>`
-                : "";
-            return `
-              <div class="list-item">
-                <div class="list-row">
-                  <span class="list-name">
-                    <span class="seat-dot ${s.online ? "online" : "offline"}" title="${
-                      s.online ? "在线" : "离线"
-                    }"></span>
-                    ${esc(s.seat_code || "车位")}
-                    ${s.is_me ? '<span class="tag-me">我</span>' : ""}
-                    ${switchedTag}
-                  </span>
-                  <span class="list-val">占 ${esc(fmtPct(share))} · ${esc(fmtPts(pts))} 点</span>
-                </div>
-                <div class="bar-track">
-                  <div class="bar-fill ${s.is_me ? "bar-me" : "bar-peer"}" style="width:${
-                    share > 0 ? Math.max(3, share) : 0
-                  }%"></div>
-                </div>
-              </div>
-            `;
-          })
-          .join("")
-      : `<div class="card-sub">暂无全车对比数据</div>`;
+  const seatEntry = qs?.pools?.[seatPool]?.[selWin];
+  const seatOnline = new Map(seats.map((s) => [s.seat_code, s]));
+  let seatsHtml;
+  if (qs && isQuotaShareLive(seatEntry) && Array.isArray(seatEntry.seats) && seatEntry.seats.length > 0) {
+    seatsHtml = seatEntry.seats
+      .map((s) => {
+        const extra = seatOnline.get(s.seat_code) || {};
+        const switchedTag =
+          extra.account_status === "switched_out" ? `<span class="tag-mini">非车队号</span>` : "";
+        return `
+          <div class="list-item">
+            <div class="list-row">
+              <span class="list-name">
+                <span class="seat-dot ${extra.online ? "online" : "offline"}" title="${
+                  extra.online ? "在线" : "离线"
+                }"></span>
+                ${esc(s.seat_code || "车位")}
+                ${s.is_me ? '<span class="tag-me">我</span>' : ""}
+                ${switchedTag}
+              </span>
+              <span class="list-val">${esc(fmtQuotaPct(s.used_pct))}</span>
+            </div>
+            ${shareBar(s.used_pct, s.is_me ? "bar-me" : "bar-peer")}
+          </div>
+        `;
+      })
+      .join("");
+  } else if (seats.length > 0) {
+    const use7d = selWin === "weekly";
+    seatsHtml = seats
+      .map((s) => {
+        const share = Math.max(0, Math.min(100, Number(use7d ? s.share_pct_7d || 0 : s.share_pct_5h || 0)));
+        return `
+          <div class="list-item">
+            <div class="list-row">
+              <span class="list-name">
+                <span class="seat-dot ${s.online ? "online" : "offline"}"></span>
+                ${esc(s.seat_code || "车位")}
+                ${s.is_me ? '<span class="tag-me">我</span>' : ""}
+              </span>
+              <span class="list-val">占全车用量 ${esc(fmtQuotaPct(share))}</span>
+            </div>
+            <div class="bar-track"><div class="bar-fill ${s.is_me ? "bar-me" : "bar-peer"}" style="width:${
+              share > 0 ? Math.max(3, share) : 0
+            }%"></div></div>
+          </div>
+        `;
+      })
+      .join("");
+  } else {
+    seatsHtml = `<div class="card-sub">暂无全车对比数据</div>`;
+  }
+  const statusBad = overage.is_overage || overFair;
+  const statusText = overage.is_overage ? "⚠ 用量偏高" : overFair ? "⚠ 超出每人份额" : "✓ 用量正常";
 
   const skippedText =
     Number(acc.records_skipped_total || 0) > 0
@@ -395,9 +461,7 @@ function render() {
               group.name || "家庭组"
             )}</span>
             <span class="pill seat">${esc(member.seat_code || "本车位")}</span>
-            <span class="pill ${overage.is_overage ? "danger" : "ok"}">${
-              overage.is_overage ? "⚠ 用量偏高" : "✓ 用量正常"
-            }</span>
+            <span class="pill ${statusBad ? "danger" : "ok"}">${esc(statusText)}</span>
           </div>
           <div class="actions">
             <button id="btn-auto" class="btn ${
@@ -453,44 +517,26 @@ function render() {
       <div class="grid-main">
         <section class="card">
           <div class="card-head">
-            <span class="card-title">我用了多少</span>
-            <span class="card-sub">全车共 ${esc(fmtPts(curWin.group_total_equivalent_points))} 点</span>
+            <span class="card-title">我用了总额度多少</span>
+            <span class="card-sub">${
+              fair > 0
+                ? `${esc(qs?.seat_limit || group.seat_limit || "")} 人车 · 每人份额 ${esc(fmtQuotaPct(fair))}`
+                : ""
+            }</span>
           </div>
+          <div class="list-block">${myShareHtml}</div>
+          ${qs ? `<div class="card-sub">${esc(QUOTA_SHARE_HINT)}</div>` : ""}
           <div class="win-tabs">
-            <button class="win-tab ${state.selectedWindow === "rolling_5h" ? "active" : ""}" data-win="rolling_5h">
-              <span class="win-tab-label">近 5 小时</span>
-              <span class="win-tab-pts">占全车 ${esc(fmtPct(w5.share_pct))}</span>
-              <span class="win-tab-share">约 ${esc(fmtUsdFromPoints(w5.my_equivalent_points))}</span>
+            <button class="win-tab ${selWin === "weekly" ? "active" : ""}" data-win="weekly">
+              <span class="win-tab-label">本周</span>
             </button>
-            <button class="win-tab ${state.selectedWindow === "today" ? "active" : ""}" data-win="today">
-              <span class="win-tab-label">今天</span>
-              <span class="win-tab-pts">占全车 ${esc(fmtPct(wt.share_pct))}</span>
-              <span class="win-tab-share">约 ${esc(fmtUsdFromPoints(wt.my_equivalent_points))}</span>
+            <button class="win-tab ${selWin === "5h" ? "active" : ""}" data-win="5h">
+              <span class="win-tab-label">这 5 小时</span>
             </button>
-            <button class="win-tab ${state.selectedWindow === "rolling_7d" ? "active" : ""}" data-win="rolling_7d">
-              <span class="win-tab-label">近 7 天</span>
-              <span class="win-tab-pts">占全车 ${esc(fmtPct(w7.share_pct))}</span>
-              <span class="win-tab-share">约 ${esc(fmtUsdFromPoints(w7.my_equivalent_points))}</span>
-            </button>
-          </div>
-          <div class="win-detail">
-            <div class="kv-grid">
-              <div class="kv-item">
-                <span class="kv-k">我的用量</span>
-                <span class="kv-v">${esc(fmtPts(curWin.my_equivalent_points))} 点（约 ${esc(
-                  fmtUsdFromPoints(curWin.my_equivalent_points)
-                )}）</span>
-              </div>
-              <div class="kv-item">
-                <span class="kv-k">对话轮次</span>
-                <span class="kv-v">${esc(curWin.my_turns || 0)} 轮</span>
-              </div>
-            </div>
-            ${budgetHtml}
-            <div class="card-sub">${esc(POINTS_HINT)}</div>
           </div>
           <div class="card-head">
             <span class="card-title">主要用在哪些模型</span>
+            <span class="card-sub">${selWin === "5h" ? "近 5 小时" : "近 7 天"} · ${esc(curWin.my_turns || 0)} 轮</span>
           </div>
           <div class="list-block">${modelsHtml}</div>
         </section>
@@ -498,7 +544,9 @@ function render() {
         <section class="card">
           <div class="card-head">
             <span class="card-title">全车谁用得多</span>
-            <span class="card-sub">${use7dSeats ? "近 7 天" : "近 5 小时"} · 只显示车位号</span>
+            <span class="card-sub">${
+              qs ? `${esc(POOL_LABELS[seatPool])} · ${selWinLabel} · 占总额度` : selWin === "5h" ? "近 5 小时" : "近 7 天"
+            } · 只显示车位号</span>
           </div>
           <div class="list-block">${seatsHtml}</div>
         </section>

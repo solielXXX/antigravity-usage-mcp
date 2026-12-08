@@ -223,6 +223,42 @@ function startMockBackend({ boundEmailHash = null } = {}) {
                 },
               },
             },
+            quota_share: {
+              seat_limit: 5,
+              fair_share_pct: 20,
+              pools: {
+                gemini: {
+                  "5h": {
+                    status: "ok",
+                    reset_time: "2099-01-01T05:00:00Z",
+                    official_used_pct: 9.44,
+                    my_used_pct: 2.12,
+                    my_share_of_used_pct: 22.5,
+                    unattributed_pct: 0,
+                    seats: [
+                      { seat_code: "车位3", is_me: false, used_pct: 7.32 },
+                      { seat_code: "车位1", is_me: true, used_pct: 2.12 },
+                    ],
+                  },
+                  weekly: {
+                    status: "ok",
+                    reset_time: "2099-01-07T00:00:00Z",
+                    official_used_pct: 11.74,
+                    my_used_pct: 2.6,
+                    my_share_of_used_pct: 22.1,
+                    unattributed_pct: 0,
+                    seats: [
+                      { seat_code: "车位3", is_me: false, used_pct: 9.14 },
+                      { seat_code: "车位1", is_me: true, used_pct: 2.6 },
+                    ],
+                  },
+                },
+                third_party: {
+                  "5h": { status: "no_data", my_used_pct: null, seats: [] },
+                  weekly: { status: "reset", reset_time: "2000-01-01T00:00:00Z", my_used_pct: null, seats: [] },
+                },
+              },
+            },
           })
         );
         return;
@@ -437,13 +473,15 @@ test("MCP stdio V2.2 initialize, resources, MCP Apps tools, status-cache, and my
     const myText = myRes.result.content[0].text;
     assert.ok(myText.includes("美区 1 号车"));
     assert.ok(myText.includes("车位1"));
-    assert.ok(myText.includes("210.5 点"));
-    assert.ok(myText.includes("22.5%"));
+    assert.ok(myText.includes("我用了多少（占全车总额度，5 人车每人份额 20%）"), myText);
+    assert.ok(myText.includes("Gemini：本周 2.6%，这 5 小时 2.1%"), myText);
+    assert.ok(myText.includes("Claude/GPT：本周刚重置"), myText);
+    assert.ok(!/\d 点/.test(myText), "points are no longer shown to users");
     assert.ok(myText.includes("/share/abc123slug"));
     assert.ok(myText.includes("车队额度（官方剩余）"));
     assert.ok(myText.includes("还剩 91%"));
     assert.ok(myText.includes("还剩 88%"));
-    assert.ok(myText.includes("100 点 ≈ 1 美元"));
+    assert.ok(myText.includes("每人份额 = 100% ÷ 车位数"));
     assert.ok(!myText.includes(carpoolEmail), "my_usage must never leak email plaintext");
     assert.ok(!myText.includes("agm_test_secret_tok"), "my_usage must never leak token");
 
@@ -455,6 +493,8 @@ test("MCP stdio V2.2 initialize, resources, MCP Apps tools, status-cache, and my
     assert.equal(myStruct.group_seats[0].is_me, true);
     assert.equal(myStruct.official_pools.gemini["5h"].remaining_pct, 90.56);
     assert.equal(myStruct.account.account_status, "matched");
+    assert.equal(myStruct.quota_share.fair_share_pct, 20);
+    assert.equal(myStruct.quota_share.pools.gemini.weekly.seats[1].is_me, true);
 
     // 3b. usage_dashboard with empty {} arguments (entrypoint launch behavior)
     const dashRes = await rpc.request("tools/call", {
@@ -488,6 +528,9 @@ test("MCP stdio V2.2 initialize, resources, MCP Apps tools, status-cache, and my
     assert.equal(statusCacheObj.seat_code, "车位1");
     assert.equal(statusCacheObj.my_points_5h, 210.5);
     assert.equal(statusCacheObj.share_pct_5h, 22.5);
+    assert.equal(statusCacheObj.quota_share.pools.gemini.weekly.my_used_pct, 2.6);
+    assert.equal(statusCacheObj.quota_share.fair_share_pct, 20);
+    assert.ok(!("seats" in statusCacheObj.quota_share.pools.gemini.weekly), "status cache keeps only my own numbers");
     assert.equal(statusCacheObj.account_status, "matched");
     assert.equal(statusCacheObj.official_latest.gemini["5h"].remaining_pct, 90.56);
 

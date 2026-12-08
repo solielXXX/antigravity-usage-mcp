@@ -257,7 +257,9 @@ test("CLI setup calls GET /api/my-usage for connectivity check and prints summar
     assert.ok(okRes.stdout.includes(configPath));
     assert.ok(okRes.stdout.includes("测试家庭组"));
     assert.ok(okRes.stdout.includes("车位2"));
-    assert.ok(okRes.stdout.includes("123.4 点"));
+    // Old server without quota_share: falls back to "share of the car's usage".
+    assert.ok(okRes.stdout.includes("近 5 小时占全车用量 18.5%"), okRes.stdout);
+    assert.ok(!/\d 点/.test(okRes.stdout));
     assert.ok(okRes.stdout.includes("/share/demo-share-slug"));
     assert.ok(okRes.stdout.includes("my_usage"));
     assert.ok(!okRes.stdout.includes("agm_valid_demo_token"), "CLI stdout must not echo raw token");

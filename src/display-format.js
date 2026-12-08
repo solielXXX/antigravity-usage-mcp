@@ -2,13 +2,17 @@
  * Plain-language display helpers shared by the CLI status line, the chat report
  * and the MCP App panel (pure functions, no Node APIs, so the UI bundle can import them).
  *
- * "点" (equivalent points): usage converted at each model's official API list price,
- * 100 点 ≈ 1 USD. It only exists so that usage of cheap and expensive models can be compared.
+ * What users see is "how much of the car's total official quota I used", e.g. 本周 12%
+ * against a fair share of 20% in a 5-seat car. The server estimates it by splitting the
+ * official used percentage between seats in proportion to their reported usage
+ * ("equivalent points", priced at each model's API list price). Points are only that
+ * internal weight and are not shown to users any more.
  */
 
 export const POINTS_PER_USD = 100;
 
-export const POINTS_HINT = "「点」= 按各模型官方 API 价格折算的用量，100 点 ≈ 1 美元，用来比较不同模型的消耗。";
+export const QUOTA_SHARE_HINT =
+  "「用了总额度 X%」= 官方显示全车用掉的额度，按各车位上报的用量分摊到每个人（估算）；每人份额 = 100% ÷ 车位数。";
 
 function num(n) {
   const v = Number(n);
@@ -70,4 +74,60 @@ export function fmtRemaining(bucket, now = new Date()) {
 
 export function fmtAccountModeCn(mode) {
   return { carpool: "车队号", other: "非车队号", unknown: "未识别" }[mode] || "未识别";
+}
+
+/** Share of the official quota: 19.24 -> "19.2%", 0 -> "0%", 0.04 -> "<0.1%". */
+export function fmtQuotaPct(pct) {
+  const v = Math.max(0, num(pct));
+  if (v > 0 && v < 0.1) return "<0.1%";
+  const r = Math.round(v * 10) / 10;
+  return r % 1 === 0 ? `${r.toFixed(0)}%` : `${r.toFixed(1)}%`;
+}
+
+export const POOL_LABELS = { gemini: "Gemini", third_party: "Claude/GPT" };
+
+/** A window entry from `quota_share` that still describes the current official window. */
+export function isQuotaShareLive(entry, now = new Date()) {
+  if (!entry || entry.status !== "ok") return false;
+  if (entry.my_used_pct === null || entry.my_used_pct === undefined) return false;
+  if (entry.reset_time) {
+    const ts = Date.parse(entry.reset_time);
+    if (Number.isFinite(ts) && ts <= now.getTime()) return false;
+  }
+  return true;
+}
+
+/**
+ * Pick the pool to headline: Gemini (the main pool) unless only Claude/GPT has data,
+ * or I clearly used more of the Claude/GPT weekly quota.
+ * Returns { pool, label, weekly, fiveH, fair } or null.
+ */
+export function pickMyQuotaShare(quotaShare, now = new Date()) {
+  if (!quotaShare || typeof quotaShare !== "object" || !quotaShare.pools) return null;
+  const fair = num(quotaShare.fair_share_pct);
+  const view = (pool) => {
+    const p = quotaShare.pools[pool] || {};
+    const weekly = isQuotaShareLive(p.weekly, now) ? p.weekly : null;
+    const fiveH = isQuotaShareLive(p["5h"], now) ? p["5h"] : null;
+    if (!weekly && !fiveH) return null;
+    return { pool, label: POOL_LABELS[pool], weekly, fiveH, fair };
+  };
+  const g = view("gemini");
+  const t = view("third_party");
+  if (g && t) {
+    const gw = num(g.weekly?.my_used_pct);
+    const tw = num(t.weekly?.my_used_pct);
+    return tw > gw ? t : g;
+  }
+  return g || t;
+}
+
+/** "超出份额" when above the fair share, "接近份额" from 80% of it, otherwise null. */
+export function quotaShareLevel(usedPct, fairPct) {
+  const used = num(usedPct);
+  const fair = num(fairPct);
+  if (fair <= 0) return null;
+  if (used > fair) return "over";
+  if (used >= fair * 0.8) return "near";
+  return null;
 }

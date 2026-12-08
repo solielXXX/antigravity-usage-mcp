@@ -374,7 +374,7 @@ async function main() {
           ? ` | 跳过非车队号：${res.records_skipped_other_account} 条`
           : "";
       process.stdout.write(
-        `=== 上报成功 ===\n服务端：${res.server_url}\n解析记录：${res.raw_records_parsed} 条${skippedStr} | 聚合桶：${res.aggregated_buckets} 个 | 预估用量：${res.estimated_equivalent_points} 点 | 心跳已更新\n`
+        `=== 上报成功 ===\n服务端：${res.server_url}\n解析记录：${res.raw_records_parsed} 条${skippedStr} | 聚合桶：${res.aggregated_buckets} 个 | 心跳已更新\n`
       );
     }
     if (!res.ok) process.exitCode = 1;
