@@ -103,7 +103,10 @@ npm install -g github:solielXXX/antigravity-usage-mcp && antigravity-usage-mcp s
 ### 隐私与透明承诺
 
 本插件全部代码开源，可直接审计：
-- **仅扫描本地 JSONL 日志**：自动探测 `~/.gemini/antigravity/brain`、`~/.gemini/antigravity-cli/brain`，以及 **Orca 启动的反重力会话**（macOS：`~/Library/Application Support/Orca/agy-sessions/*/brain`；Windows：`%APPDATA%\Orca\agy-sessions`；Linux：`~/.config/Orca/agy-sessions`，可用 `ORCA_AGY_SESSIONS_DIR` 覆盖）下的 `transcript.jsonl`，自动跳过镜像文件。Orca 每个会话单独登录，插件从该会话自己的日志里读登录账号，只统计车队号的用量；读不到账号的会话不计入。新发现的文件里、安装插件之前的历史用量不会上报。
+- **仅扫描本地 JSONL 日志**：自动探测 `~/.gemini/antigravity/brain`、`~/.gemini/antigravity-cli/brain`，以及 **Orca 启动的反重力会话**（macOS：`~/Library/Application Support/Orca/agy-sessions/*/brain`；Windows：`%APPDATA%\Orca\agy-sessions`；Linux：`~/.config/Orca/agy-sessions`，可用 `ORCA_AGY_SESSIONS_DIR` 覆盖）下的 `transcript.jsonl`，自动跳过镜像文件。Orca 每个会话单独登录，插件从该会话自己的日志里读登录账号，只统计车队号的用量；读不到账号的会话不计入。
+- **自动发现其他程序的反重力数据**：不管是哪个程序替你调用了反重力，只要它在本机给 agy 建了自己的数据文件夹（里面有 `brain/` 和 `installation_id`），插件每 10 分钟会在常见位置（macOS：`~/Library/Application Support` 下 4 层以内、家目录下的隐藏文件夹；Windows：`%APPDATA%`、`%LOCALAPPDATA%`；Linux：`~/.config`、`~/.local/share`）找一遍，把找到的对话一起统计。账号检查和 Orca 一样，按这个文件夹自己的登录日志判断，只算车队号。手动指定了扫描目录（`--log-dir` / `ANTIGRAVITY_LOG_DIRS`）或设置 `ANTIGRAVITY_DISCOVER_DIRS=0` 时不自动发现。
+- 新发现的文件里、安装插件之前的历史用量不会上报。
+- 注意：在**其他电脑、手机或网页**上用掉的额度，本机插件看不到；那部分在面板上显示为"没人上报的用量"，需要在那台电脑上也装插件。
 - **仅上报数字与状态元数据**：模型名、思考档位、Token 数量、轮次、时间戳、设备心跳及纯枚举账号状态（`carpool` / `other` / `unknown`）。
 - **本地状态缓存零敏感信息**：`~/.antigravity-usage-monitor/status-cache.json` 仅保存车队名、脱敏车位号、自己的用量占比与池子剩余百分比，绝不写入任何 Token 或邮箱。
 - **绝不触碰隐私与凭证**：绝不读取钥匙串、Cookie、OAuth Token，绝不采集对话正文、思考过程或源代码。
