@@ -3,9 +3,11 @@
  * official quota auto-sync, self-usage query, and background poller.
  */
 
+import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { acquireStateLock, tryAcquireStateLock } from "./state-lock.js";
 import {
   expandHome,
   loadStateFile,
@@ -24,6 +26,15 @@ import {
   QuotaSyncService,
   parseBoolEnv,
 } from "./quota-sync.js";
+import {
+  POINTS_HINT,
+  fmtAccountModeCn,
+  fmtPctInt,
+  fmtPoints,
+  fmtRemaining,
+  fmtShare,
+  fmtUsdFromPoints,
+} from "./display-format.js";
 import {
   buildCachePatchFromMyUsage,
   resolveStatusCachePath,
@@ -157,6 +168,10 @@ export class UsageReporterService {
     this._serverClientConfigFetched = false;
     this._serverBoundEmailHash = null;
     this._lastClientConfigFetchMs = 0;
+    // True once the server has told us (at least once in this process) whether a carpool
+    // email is bound, or answered 404 (pre-V2.1 backend without account filtering).
+    this._clientConfigResolved = false;
+    this._lastClientConfigError = null;
 
     this.startedAt = null;
     this.lastReportAt = null;
@@ -205,13 +220,92 @@ export class UsageReporterService {
         this.config.timeoutMs
       );
       this._serverClientConfigFetched = true;
+      this._clientConfigResolved = true;
+      this._lastClientConfigError = null;
       this._lastClientConfigFetchMs = Date.now();
       this._serverBoundEmailHash = normalizeEmailHash(data?.bound_email_hash);
       return data;
-    } catch {
-      // Fault-tolerant fallback (e.g. older V2.0 backend or transient network hiccup).
+    } catch (err) {
+      if (err?.status === 404) {
+        // Older V2.0 backend without /api/client-config: account filtering does not exist there.
+        this._clientConfigResolved = true;
+        this._lastClientConfigError = null;
+      } else {
+        // Transient failure: keep the last known binding (if any) for this process.
+        this._lastClientConfigError = err?.message || String(err);
+      }
       return null;
     }
+  }
+
+  /**
+   * Fail closed: if we have never learned whether this seat has a bound carpool email,
+   * uploading now could count a personal account's usage against the carpool.
+   */
+  _accountBindingUnknown() {
+    return !this.getEffectiveBoundEmailHash() && !this._clientConfigResolved;
+  }
+
+  _lockWaitMs() {
+    return this.config.timeoutMs * 2 + 5000;
+  }
+
+  async _postReport(body, batchId) {
+    return fetchJson(
+      `${this.config.serverUrl}/api/report`,
+      {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-API-Token": this.config.apiToken,
+          // Same key on every retry of the same batch, so the server can drop duplicates.
+          "Idempotency-Key": batchId,
+        },
+        body: JSON.stringify(body),
+      },
+      this.config.timeoutMs
+    );
+  }
+
+  /**
+   * Upload the batch stored in `state.pending_batch` (if any) and only then advance offsets.
+   * Must be called while holding the state lock.
+   */
+  async _flushPendingBatch(accountWindows = null) {
+    const st = loadStateFile(this.config.stateFile);
+    const pending = st.pending_batch;
+    if (!pending || typeof pending !== "object" || !pending.id || !pending.body) {
+      return { ok: true, sent: false, records: 0, rawRecords: 0, points: 0 };
+    }
+
+    let serverResponse;
+    try {
+      serverResponse = await this._postReport(pending.body, pending.id);
+    } catch (err) {
+      if (err?.status === 409) {
+        // Server already has this batch (idempotency hit): treat as delivered.
+        serverResponse = err.body || {};
+      } else {
+        return { ok: false, sent: false, records: 0, rawRecords: 0, points: 0, error: err?.message || String(err) };
+      }
+    }
+
+    const cur = loadStateFile(this.config.stateFile);
+    if (pending.files && typeof pending.files === "object") cur.files = pending.files;
+    if (pending.baseline_at) cur.baseline_at = pending.baseline_at;
+    if (accountWindows) cur.account_windows = accountWindows;
+    delete cur.pending_batch;
+    saveStateFile(this.config.stateFile, cur);
+
+    const recordsCount = Array.isArray(pending.body.records) ? pending.body.records.length : 0;
+    return {
+      ok: true,
+      sent: true,
+      records: recordsCount,
+      rawRecords: Number(pending.raw_records || 0),
+      points: Number(pending.points || 0),
+      serverResponse,
+    };
   }
 
   async _sendAccountStateChange(change, desktopMode, cliMode) {
@@ -248,12 +342,21 @@ export class UsageReporterService {
     const pollRes = this.accountTracker.poll(boundHash);
 
     if (persist && pollRes.stateChanged) {
+      // Read-modify-write of state.json must not interleave with another process's report,
+      // or it could roll offsets back. If the lock is busy, skip: the next report run
+      // persists account_windows from this same in-memory tracker anyway.
+      let release = null;
       try {
-        const curState = loadStateFile(this.config.stateFile);
-        curState.account_windows = pollRes.account_windows;
-        saveStateFile(this.config.stateFile, curState);
+        release = tryAcquireStateLock(this.config.stateFile);
+        if (release) {
+          const curState = loadStateFile(this.config.stateFile);
+          curState.account_windows = pollRes.account_windows;
+          saveStateFile(this.config.stateFile, curState);
+        }
       } catch {
         // Ignore transient state save errors during background account polling.
+      } finally {
+        if (release) release();
       }
       this._updateStatusCacheSafe({
         account_status: pollRes.account_status,
@@ -326,8 +429,33 @@ export class UsageReporterService {
   }
 
   async _executeReport({ dryRun, fromBeginning, waitForQuotaSync = true }) {
+    const baseFail = (errMsg, extra = {}) => {
+      this.errorCount += 1;
+      this.lastError = errMsg;
+      return {
+        ok: false,
+        dry_run: Boolean(dryRun),
+        reported: false,
+        error: errMsg,
+        server_url: this.config.serverUrl,
+        log_dirs: this.config.logDirs,
+        ...extra,
+      };
+    };
+
+    // Re-scanning from the beginning and *uploading* would count all history a second time.
+    if (fromBeginning && !dryRun) {
+      return baseFail("from_beginning 只能配合 dry_run 使用：真实上报时从头扫描会把全部历史用量重复计入车队");
+    }
+
     if (!dryRun && this.config.apiToken) {
       await this.refreshClientConfig({ force: true });
+    }
+
+    if (!dryRun && this.config.apiToken && this._accountBindingUnknown()) {
+      return baseFail(
+        `无法从服务端获取车队绑定配置（${this._lastClientConfigError || "未知错误"}），为避免把私人账号用量计入车队，本次暂停上报，稍后自动重试`
+      );
     }
 
     const boundHash = this.getEffectiveBoundEmailHash();
@@ -343,18 +471,23 @@ export class UsageReporterService {
         }
       : null;
 
-    const scan = scanIncremental({
-      logDirs: this.config.logDirs,
-      stateFile: this.config.stateFile,
-      fromBeginning,
-      accountFilter,
-    });
-    scan.new_state.account_windows = pollRes.account_windows;
+    const runScan = () => {
+      const scan = scanIncremental({
+        logDirs: this.config.logDirs,
+        stateFile: this.config.stateFile,
+        fromBeginning,
+        accountFilter,
+        baselineIfFresh: !fromBeginning,
+      });
+      scan.new_state.account_windows = pollRes.account_windows;
+      return scan;
+    };
 
-    const summary = {
+    const buildSummary = (scan) => ({
       files_discovered: scan.files_discovered,
       files_skipped_mirrors: scan.files_skipped_mirrors,
       files_with_new_bytes: scan.files_with_new_bytes,
+      files_baselined: scan.files_baselined,
       raw_records_parsed: scan.raw_records_parsed,
       records_skipped_other_account: scan.records_skipped_other_account,
       aggregated_buckets: scan.aggregated_buckets,
@@ -371,56 +504,80 @@ export class UsageReporterService {
         desktop: pollRes.desktop_mode,
         cli: pollRes.cli_mode,
       },
-    };
+    });
 
     if (dryRun) {
+      const scan = runScan();
       return {
         ok: true,
         dry_run: true,
         reported: false,
         heartbeat_sent: false,
         log_dirs: this.config.logDirs,
-        ...summary,
+        ...buildSummary(scan),
       };
     }
 
     if (!this.config.apiToken) {
-      const errMsg = "未配置 USAGE_API_TOKEN，无法向服务端上报";
-      this.errorCount += 1;
-      this.lastError = errMsg;
+      return baseFail("未配置 USAGE_API_TOKEN，无法向服务端上报");
+    }
+
+    // Only one process (Desktop / each agy CLI session) may scan + upload + save at a time.
+    const release = await acquireStateLock(this.config.stateFile, { waitMs: this._lockWaitMs() });
+    if (!release) {
       return {
-        ok: false,
+        ok: true,
         dry_run: false,
         reported: false,
-        error: errMsg,
+        heartbeat_sent: false,
+        skipped: "lock_busy",
         server_url: this.config.serverUrl,
         log_dirs: this.config.logDirs,
       };
     }
 
+    let scan;
+    let serverResponse;
+    let pendingFlushed = { sent: false, records: 0, rawRecords: 0, points: 0 };
     try {
-      let serverResponse;
+      // 1. Deliver a batch left over from a previous run (e.g. response timed out).
+      pendingFlushed = await this._flushPendingBatch(pollRes.account_windows);
+      if (!pendingFlushed.ok) {
+        return baseFail(`补发上次未确认的上报批次失败：${pendingFlushed.error}`);
+      }
+
+      // 2. Scan new bytes. Offsets only advance after the server confirms.
+      scan = runScan();
+
       if (scan.aggregated_records.length > 0) {
-        serverResponse = await fetchJson(
-          `${this.config.serverUrl}/api/report`,
-          {
-            method: "POST",
-            headers: {
-              "Content-Type": "application/json",
-              "X-API-Token": this.config.apiToken,
-            },
-            body: JSON.stringify({
-              device_name: this.config.deviceName,
-              client_type: this.config.clientType,
-              client_version: CLIENT_VERSION,
-              desktop_mode: pollRes.desktop_mode,
-              cli_mode: pollRes.cli_mode,
-              account_status: pollRes.account_status,
-              records: scan.aggregated_records,
-            }),
+        const pending = {
+          id: crypto.randomUUID(),
+          created_at: utcNowIso(),
+          raw_records: scan.raw_records_parsed,
+          points: scan.estimated_equivalent_points,
+          body: {
+            device_name: this.config.deviceName,
+            client_type: this.config.clientType,
+            client_version: CLIENT_VERSION,
+            desktop_mode: pollRes.desktop_mode,
+            cli_mode: pollRes.cli_mode,
+            account_status: pollRes.account_status,
+            records: scan.aggregated_records,
           },
-          this.config.timeoutMs
-        );
+          files: scan.new_state.files,
+          baseline_at: scan.new_state.baseline_at || null,
+        };
+        // Write the outbox first, so a lost response is retried with the same batch id.
+        const outbox = loadStateFile(this.config.stateFile);
+        outbox.pending_batch = pending;
+        outbox.account_windows = pollRes.account_windows;
+        saveStateFile(this.config.stateFile, outbox);
+
+        const sent = await this._flushPendingBatch(pollRes.account_windows);
+        if (!sent.ok) {
+          return baseFail(sent.error);
+        }
+        serverResponse = sent.serverResponse;
       } else {
         serverResponse = await fetchJson(
           `${this.config.serverUrl}/api/heartbeat`,
@@ -442,82 +599,75 @@ export class UsageReporterService {
           },
           this.config.timeoutMs
         );
+        // Nothing to upload: persist offsets (skipped/baselined bytes) & account_windows.
+        saveStateFile(this.config.stateFile, scan.new_state);
       }
-
-      // Persist offsets & account_windows ONLY after HTTP 2xx succeeds.
-      saveStateFile(this.config.stateFile, scan.new_state);
-
-      this.lastReportAt = utcNowIso();
-      this.totalReportRuns += 1;
-      this.totalRecordsReported += scan.raw_records_parsed;
-      this.lastRunSkippedOtherAccount = scan.records_skipped_other_account;
-      this.totalRecordsSkippedOtherAccount += scan.records_skipped_other_account;
-      this.totalEquivalentPoints = Number(
-        (this.totalEquivalentPoints + scan.estimated_equivalent_points).toFixed(4)
-      );
-      this.lastError = null;
-
-      // Update lightweight status-cache for CLI statusLine (zero sensitive data).
-      this._updateStatusCacheSafe({
-        seat_code:
-          typeof serverResponse?.seat_code === "string" && serverResponse.seat_code.trim()
-            ? serverResponse.seat_code.trim()
-            : undefined,
-        account_status: pollRes.account_status,
-        desktop_mode: pollRes.desktop_mode,
-        cli_mode: pollRes.cli_mode,
-      });
-
-      // Trigger official `agy usage --json` quota sync if due (strictly guarded against cross-pool).
-      const quotaPromise = this.quotaSync
-        .syncIfDue({
-          serverUrl: this.config.serverUrl,
-          apiToken: this.config.apiToken,
-          deviceName: this.config.deviceName,
-          boundEmailHash: boundHash,
-          cliMode: pollRes.cli_mode,
-        })
-        .then((res) => {
-          if (res?.synced && Array.isArray(res.snapshots) && res.snapshots.length > 0) {
-            const officialPatch = snapshotsArrayToOfficialLatest(res.snapshots);
-            if (officialPatch) {
-              this._updateStatusCacheSafe({ official_latest: officialPatch });
-            }
-          }
-          return res;
-        });
-      let quotaSyncRes;
-      if (waitForQuotaSync) {
-        quotaSyncRes = await quotaPromise;
-      } else {
-        quotaPromise.catch(() => {});
-        quotaSyncRes = { ok: true, synced: false, status: "triggered_async" };
-      }
-
-      return {
-        ok: true,
-        dry_run: false,
-        reported: scan.aggregated_records.length > 0,
-        heartbeat_sent: true,
-        server_url: this.config.serverUrl,
-        log_dirs: this.config.logDirs,
-        server_response: serverResponse,
-        official_quota_sync: quotaSyncRes,
-        ...summary,
-      };
     } catch (err) {
-      const errMsg = err?.message || String(err);
-      this.errorCount += 1;
-      this.lastError = errMsg;
-      return {
-        ok: false,
-        dry_run: false,
-        reported: false,
-        error: errMsg,
-        server_url: this.config.serverUrl,
-        log_dirs: this.config.logDirs,
-      };
+      return baseFail(err?.message || String(err));
+    } finally {
+      release();
     }
+
+    this.lastReportAt = utcNowIso();
+    this.totalReportRuns += 1;
+    this.totalRecordsReported += scan.raw_records_parsed + pendingFlushed.rawRecords;
+    this.lastRunSkippedOtherAccount = scan.records_skipped_other_account;
+    this.totalRecordsSkippedOtherAccount += scan.records_skipped_other_account;
+    this.totalEquivalentPoints = Number(
+      (this.totalEquivalentPoints + scan.estimated_equivalent_points + pendingFlushed.points).toFixed(4)
+    );
+    this.lastError = null;
+
+    // Update lightweight status-cache for CLI statusLine (zero sensitive data).
+    this._updateStatusCacheSafe({
+      seat_code:
+        typeof serverResponse?.seat_code === "string" && serverResponse.seat_code.trim()
+          ? serverResponse.seat_code.trim()
+          : undefined,
+      account_status: pollRes.account_status,
+      desktop_mode: pollRes.desktop_mode,
+      cli_mode: pollRes.cli_mode,
+    });
+
+    // Trigger official `agy usage --json` quota sync if due (strictly guarded against cross-pool).
+    const quotaPromise = this.quotaSync
+      .syncIfDue({
+        serverUrl: this.config.serverUrl,
+        apiToken: this.config.apiToken,
+        deviceName: this.config.deviceName,
+        boundEmailHash: boundHash,
+        cliMode: pollRes.cli_mode,
+      })
+      .then((res) => {
+        if (res?.synced && Array.isArray(res.snapshots) && res.snapshots.length > 0) {
+          const officialPatch = snapshotsArrayToOfficialLatest(res.snapshots);
+          if (officialPatch) {
+            this._updateStatusCacheSafe({ official_latest: officialPatch });
+          }
+        }
+        return res;
+      });
+    let quotaSyncRes;
+    if (waitForQuotaSync) {
+      quotaSyncRes = await quotaPromise;
+    } else {
+      quotaPromise.catch(() => {});
+      quotaSyncRes = { ok: true, synced: false, status: "triggered_async" };
+    }
+
+    return {
+      ok: true,
+      dry_run: false,
+      reported: scan.aggregated_records.length > 0,
+      heartbeat_sent: true,
+      pending_batch_resent: pendingFlushed.sent,
+      pending_batch_records: pendingFlushed.records,
+      server_url: this.config.serverUrl,
+      log_dirs: this.config.logDirs,
+      server_response: serverResponse,
+      official_quota_sync: quotaSyncRes,
+      ...buildSummary(scan),
+    };
   }
 
   async fetchMyUsage({ skipSync = false } = {}) {
@@ -527,10 +677,12 @@ export class UsageReporterService {
     if (!skipSync) {
       const syncRes = await this.reportNow({ dryRun: false, waitForQuotaSync: false });
       skippedThisRun = Number(syncRes.records_skipped_other_account || 0);
-      if (!syncRes.ok) {
+      if (syncRes.skipped === "lock_busy") {
+        syncNote = "其他 Antigravity 进程正在同步本地记录，本次已跳过，以下为服务端已有数据";
+      } else if (!syncRes.ok) {
         syncNote = `本地增量同步失败（${syncRes.error}），以下为服务端已有数据`;
       } else if (syncRes.reported) {
-        syncNote = `已先同步本地新增 ${syncRes.raw_records_parsed} 条记录（约 ${syncRes.estimated_equivalent_points} pt）${
+        syncNote = `已先同步本地新增 ${syncRes.raw_records_parsed} 条记录（约 ${fmtPoints(syncRes.estimated_equivalent_points)} 点）${
           skippedThisRun > 0 ? `，已跳过非车队号记录 ${skippedThisRun} 条` : ""
         }`;
       } else {
@@ -588,6 +740,7 @@ export class UsageReporterService {
       account_poll_interval_seconds: this.config.accountPollInterval,
       token_configured: Boolean(this.config.apiToken),
       account_filter_enabled: Boolean(boundHash),
+      account_binding_known: !this._accountBindingUnknown(),
       account_status: this.accountTracker.getAccountStatus(boundHash),
       account_modes: this.accountTracker.getModes(),
       records_skipped_other_account: this.totalRecordsSkippedOtherAccount,
@@ -604,130 +757,102 @@ export class UsageReporterService {
   }
 }
 
-function fmtNum(n) {
-  const v = Number(n || 0);
-  if (v >= 1_000_000) return `${(v / 1_000_000).toFixed(2)}M`;
-  if (v >= 1_000) return `${(v / 1_000).toFixed(1)}K`;
-  return String(Math.round(v));
-}
-
-function fmtModeCn(mode) {
-  return { carpool: "车队号", other: "已切他号", unknown: "未知" }[mode] || String(mode || "未知");
-}
-
-function fmtResetBrief(resetIso) {
-  if (!resetIso) return "满额/未计时";
-  const ts = Date.parse(resetIso);
-  if (Number.isNaN(ts) || new Date(ts).getUTCFullYear() <= 1970) return "满额/未计时";
-  const diffMs = ts - Date.now();
-  if (diffMs <= 0) return `重置 ${resetIso}`;
-  const totalMins = Math.ceil(diffMs / 60000);
-  const days = Math.floor(totalMins / (24 * 60));
-  const hours = Math.floor((totalMins % (24 * 60)) / 60);
-  const mins = totalMins % 60;
-  if (days > 0) return `${days}天${hours}h后重置（${resetIso}）`;
-  if (hours > 0) return `${hours}h${mins}m后重置（${resetIso}）`;
-  return `${Math.max(1, mins)}m后重置（${resetIso}）`;
-}
-
+/**
+ * Plain-language report shown when the user asks "我的额度" in chat / `--my-usage`.
+ * Order: is everything OK → how much quota the car has left → how much I used.
+ * Token-level details stay in structuredContent / the panel, not in this text.
+ */
 export function formatMyUsageChineseReport(data, syncNote = null, localMeta = null) {
   const m = data.member || {};
   const g = data.group || {};
-  const w5 = data.windows?.rolling_5h || {};
-  const wt = data.windows?.today || {};
-  const w7 = data.windows?.rolling_7d || {};
   const over = data.overage || {};
+  const wins = data.windows || {};
 
   const lines = [];
-  lines.push(`【${g.name || "家庭组"} · 我的反重力额度报告（${m.seat_code || "本车位"}）】`);
-  if (syncNote) lines.push(`同步状态：${syncNote}`);
   lines.push(
-    `状态：${over.is_overage ? `⚠ 触发超额提醒（${(over.reasons || []).join("；")}）` : "✓ 用量均衡正常"}`
+    `【${g.name || "家庭组"} · ${m.seat_code || "本车位"}】${over.is_overage ? "⚠ 用量偏高" : "✓ 用量正常"}`
   );
-  if (localMeta) {
-    if (localMeta.account_filter_enabled) {
-      const dm = fmtModeCn(localMeta.account_modes?.desktop);
-      const cm = fmtModeCn(localMeta.account_modes?.cli);
-      const skippedPart =
-        localMeta.records_skipped_this_run > 0
-          ? `，本次跳过非车队记录 ${localMeta.records_skipped_this_run} 条`
-          : "";
-      lines.push(`账号过滤：已启用（桌面：${dm} / CLI：${cm}${skippedPart}）`);
-    } else {
-      lines.push("账号过滤：未启用（全量统计）");
-    }
+  if (over.is_overage && Array.isArray(over.reasons) && over.reasons.length > 0) {
+    lines.push(`原因：${over.reasons.join("；")}`);
   }
-  if (m.expires_at) lines.push(`车位到期日：${m.expires_at}`);
   lines.push("");
 
-  const fmtWin = (w) => {
-    const budgetPart =
-      w.group_budget_points != null
-        ? ` / 参考预算 ${w.group_budget_points} pt（全车已用 ${w.group_budget_used_pct ?? 0}%）`
-        : "";
-    return [
-      `▸ ${w.label || ""}：我的消耗 ${Number(w.my_equivalent_points || 0).toFixed(1)} pt（占全车 ${Number(
-        w.share_pct || 0
-      ).toFixed(1)}%）`,
-      `  Token：输入 ${fmtNum(w.my_input_tokens)} / 输出 ${fmtNum(w.my_output_tokens)}${
-        w.my_thinking_tokens ? ` / 思考 ${fmtNum(w.my_thinking_tokens)}` : ""
-      }${w.my_cache_read_tokens ? ` / 缓存 ${fmtNum(w.my_cache_read_tokens)}` : ""}（${w.my_turns || 0} 轮）`,
-      `  全车累计：${Number(w.group_total_equivalent_points || 0).toFixed(1)} pt${budgetPart}`,
-    ].join("\n");
-  };
-
-  lines.push(fmtWin(w5));
-  lines.push(fmtWin(wt));
-  lines.push(fmtWin(w7));
-
-  const models5h = w5.my_models || [];
-  if (models5h.length > 0) {
-    lines.push("");
-    lines.push(
-      `近 5h 主要模型：${models5h
-        .slice(0, 5)
-        .map((md) => `${md.model} ${Number(md.equivalent_points).toFixed(1)}pt(${md.turns}轮)`)
-        .join("、")}`
-    );
-  }
-
+  // 1. How much of the car's official quota is left
   const official = data.pool_snapshots?.official_latest || null;
-  const g5 = official?.gemini?.["5h"];
-  const gw = official?.gemini?.weekly;
-  const t5 = official?.third_party?.["5h"];
-  const tw = official?.third_party?.weekly;
-
-  if (g5 || gw || t5 || tw) {
-    lines.push("");
-    lines.push("本车官方实时池子水位：");
-    if (g5 || gw) {
-      const parts = [];
-      if (g5) parts.push(`5h 剩余 ${g5.remaining_pct}%（${fmtResetBrief(g5.reset_time)}）`);
-      if (gw) parts.push(`每周剩余 ${gw.remaining_pct}%（${fmtResetBrief(gw.reset_time)}）`);
-      lines.push(`  - Gemini 池：${parts.join(" | ")}`);
-    }
-    if (t5 || tw) {
-      const parts = [];
-      if (t5) parts.push(`5h 剩余 ${t5.remaining_pct}%（${fmtResetBrief(t5.reset_time)}）`);
-      if (tw) parts.push(`每周剩余 ${tw.remaining_pct}%（${fmtResetBrief(tw.reset_time)}）`);
-      lines.push(`  - Claude & GPT 池：${parts.join(" | ")}`);
-    }
+  const poolLine = (name, pool) => {
+    const parts = [];
+    const five = fmtRemaining(pool?.["5h"]);
+    const weekly = fmtRemaining(pool?.weekly);
+    if (five) parts.push(`5 小时内${five}`);
+    if (weekly) parts.push(`本周${weekly}`);
+    return parts.length ? `  ${name}：${parts.join("，")}` : null;
+  };
+  const poolLines = official
+    ? [poolLine("Gemini", official.gemini), poolLine("Claude / GPT", official.third_party)].filter(Boolean)
+    : [];
+  if (poolLines.length > 0) {
+    lines.push("车队额度（官方剩余）：");
+    lines.push(...poolLines);
   } else {
     const snapG = data.latest_pool_snapshots?.gemini;
     const snapT = data.latest_pool_snapshots?.third_party;
-    if (snapG || snapT) {
-      const snapParts = [];
-      if (snapG) snapParts.push(`Gemini 池剩余 ${snapG.remaining_pct}%`);
-      if (snapT) snapParts.push(`第三方池剩余 ${snapT.remaining_pct}%`);
-      lines.push(`官方池子最新快照：${snapParts.join(" | ")}`);
+    const parts = [];
+    if (snapG) parts.push(`Gemini 还剩 ${fmtPctInt(snapG.remaining_pct)}`);
+    if (snapT) parts.push(`Claude / GPT 还剩 ${fmtPctInt(snapT.remaining_pct)}`);
+    lines.push(parts.length ? `车队额度：${parts.join("，")}` : "车队额度：暂无官方数据（等 agy CLI 自动同步）");
+  }
+  lines.push("");
+
+  // 2. How much I used, as a share of the whole car
+  lines.push("我的用量：");
+  for (const [key, label] of [
+    ["rolling_5h", "近 5 小时"],
+    ["today", "今天"],
+    ["rolling_7d", "近 7 天"],
+  ]) {
+    const w = wins[key] || {};
+    lines.push(
+      `  ${label}：占全车 ${fmtShare(w.share_pct)}，${fmtPoints(w.my_equivalent_points)} 点（约 ${fmtUsdFromPoints(
+        w.my_equivalent_points
+      )}）`
+    );
+  }
+  const models5h = Array.isArray(wins.rolling_5h?.my_models) ? wins.rolling_5h.my_models : [];
+  if (models5h.length > 0) {
+    lines.push(
+      `  近 5 小时主要用在：${models5h
+        .slice(0, 3)
+        .map((md) => `${md.model} ${fmtPoints(md.equivalent_points)} 点`)
+        .join("、")}`
+    );
+  }
+  lines.push("");
+  lines.push(POINTS_HINT);
+
+  // 3. Small print
+  if (localMeta) {
+    if (localMeta.account_filter_enabled) {
+      const dm = localMeta.account_modes?.desktop;
+      const cm = localMeta.account_modes?.cli;
+      const skipped =
+        localMeta.records_skipped_this_run > 0
+          ? `，本次已跳过 ${localMeta.records_skipped_this_run} 条非车队号记录`
+          : "";
+      if (dm === "carpool" && cm === "carpool") {
+        lines.push(`账号：桌面端和 CLI 登录的都是车队号${skipped}`);
+      } else {
+        lines.push(
+          `账号：桌面端 ${fmtAccountModeCn(dm)}，CLI ${fmtAccountModeCn(cm)}（非车队号的用量不计入）${skipped}`
+        );
+      }
+    } else {
+      lines.push("账号：未绑定车队邮箱，本机所有用量都计入车队");
     }
   }
-
-  lines.push("");
-  lines.push(`本车脱敏公平看板：${g.share_url || g.share_path || ""}`);
-  lines.push(
-    "（透明承诺：仅统计模型名与 Token 数字，切号过滤仅在本地做 SHA-256 哈希比对，绝不上传其他私人邮箱、对话正文、思考过程或任何凭证。）"
-  );
+  if (m.expires_at) lines.push(`车位到期：${m.expires_at}`);
+  const board = g.share_url || g.share_path;
+  if (board) lines.push(`全车明细看板：${board}`);
+  if (syncNote) lines.push(`同步：${syncNote}`);
   return lines.join("\n");
 }
 

@@ -218,7 +218,7 @@ function printHelp(subcommand = null) {
       "  --state-file <PATH>            对应 USAGE_STATE_FILE（默认 ~/.antigravity-usage-monitor/state.json）",
       "  --status-cache-file <PATH>     对应 USAGE_STATUS_CACHE_FILE（默认 ~/.antigravity-usage-monitor/status-cache.json）",
       "  --device-name <NAME>           对应 USAGE_DEVICE_NAME（默认主机名）",
-      "  --from-beginning               从头扫描（配合 --dry-run 估算历史总量）",
+      "  --from-beginning               从头扫描（只能配合 --dry-run 估算历史总量，--once 时会被拒绝）",
       "  --json                         以 JSON 输出结果",
       "  -v, --version                  显示版本号 / Show version",
       "  -h, --help                     显示帮助信息 / Show help",
