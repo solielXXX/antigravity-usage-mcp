@@ -103,7 +103,7 @@ npm install -g github:solielXXX/antigravity-usage-mcp && antigravity-usage-mcp s
 ### 隐私与透明承诺
 
 本插件全部代码开源，可直接审计：
-- **仅扫描本地 JSONL 日志**：自动探测 `~/.gemini/antigravity/brain` 与 `~/.gemini/antigravity-cli/brain` 下的 `transcript.jsonl`，自动跳过镜像文件。
+- **仅扫描本地 JSONL 日志**：自动探测 `~/.gemini/antigravity/brain`、`~/.gemini/antigravity-cli/brain`，以及 **Orca 启动的反重力会话**（macOS：`~/Library/Application Support/Orca/agy-sessions/*/brain`；Windows：`%APPDATA%\Orca\agy-sessions`；Linux：`~/.config/Orca/agy-sessions`，可用 `ORCA_AGY_SESSIONS_DIR` 覆盖）下的 `transcript.jsonl`，自动跳过镜像文件。Orca 每个会话单独登录，插件从该会话自己的日志里读登录账号，只统计车队号的用量；读不到账号的会话不计入。新发现的文件里、安装插件之前的历史用量不会上报。
 - **仅上报数字与状态元数据**：模型名、思考档位、Token 数量、轮次、时间戳、设备心跳及纯枚举账号状态（`carpool` / `other` / `unknown`）。
 - **本地状态缓存零敏感信息**：`~/.antigravity-usage-monitor/status-cache.json` 仅保存车队名、脱敏车位号、自己的用量占比与池子剩余百分比，绝不写入任何 Token 或邮箱。
 - **绝不触碰隐私与凭证**：绝不读取钥匙串、Cookie、OAuth Token，绝不采集对话正文、思考过程或源代码。
