@@ -131,3 +131,50 @@ export function quotaShareLevel(usedPct, fairPct) {
   if (used >= fair * 0.8) return "near";
   return null;
 }
+
+/**
+ * Reset time relative to now: "45 分钟后重置" / "3 小时后重置" / "4 天后重置".
+ * Returns null for missing, past or placeholder timestamps.
+ */
+export function fmtResetIn(resetIso, now = new Date()) {
+  if (!resetIso) return null;
+  const ts = Date.parse(resetIso);
+  if (Number.isNaN(ts) || new Date(ts).getUTCFullYear() <= 1970) return null;
+  const mins = Math.round((ts - now.getTime()) / 60000);
+  if (mins <= 0) return null;
+  if (mins < 60) return `${mins} 分钟后重置`;
+  const hours = mins / 60;
+  if (hours < 24) return `${hours < 10 ? Math.round(hours * 10) / 10 : Math.round(hours)} 小时后重置`;
+  const days = Math.round(hours / 24);
+  if (days > 30) {
+    const local = fmtResetLocal(resetIso, now);
+    return local ? `${local} 重置` : null;
+  }
+  return `${days} 天后重置`;
+}
+
+const MODEL_WORDS = { gpt: "GPT", oss: "OSS", gemini: "Gemini", claude: "Claude" };
+
+/** "gemini-4-neon" -> "Gemini 4 Neon", "claude-opus" -> "Claude Opus", "gpt-5" -> "GPT 5". */
+export function fmtModelName(model) {
+  const raw = String(model || "").trim();
+  if (!raw) return "未知模型";
+  return raw
+    .split(/[-_\s]+/)
+    .filter(Boolean)
+    .map((w) => MODEL_WORDS[w.toLowerCase()] || (/^\d/.test(w) ? w : w.charAt(0).toUpperCase() + w.slice(1)))
+    .join(" ");
+}
+
+/**
+ * Split one official window into what I used, what other seats used, what nobody reported
+ * and what is left, all in % of the total quota. Returns null when the entry is not live.
+ */
+export function splitQuotaWindow(entry, now = new Date()) {
+  if (!isQuotaShareLive(entry, now)) return null;
+  const used = Math.max(0, Math.min(100, num(entry.official_used_pct)));
+  const mine = Math.max(0, Math.min(used, num(entry.my_used_pct)));
+  const unreported = Math.max(0, Math.min(used - mine, num(entry.unattributed_pct)));
+  const others = Math.max(0, used - mine - unreported);
+  return { used, mine, others, unreported, remaining: Math.max(0, 100 - used) };
+}
