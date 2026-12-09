@@ -104,7 +104,7 @@ function levelOf(used, fair) {
   return quotaShareLevel(used, fair) || "ok";
 }
 
-/** One official window as a stacked bar: me | other seats | nobody reported | left, plus the fair-share tick. */
+/** One official window: the account's used / left on top, a stacked bar (me | other seats | nobody reported), then my part. */
 function renderWindowRow(label, entry, fair) {
   const split = splitQuotaWindow(entry);
   if (!split) {
@@ -117,6 +117,8 @@ function renderWindowRow(label, entry, fair) {
       </div>`;
   }
   const level = levelOf(split.mine, fair);
+  // The account as a whole: only worth a colour once it runs low.
+  const acctLevel = split.used >= 95 ? "over" : split.used >= 80 ? "near" : "ok";
   const seg = (cls, pct, title) =>
     pct > 0 ? `<div class="seg ${cls}" style="width:${Math.max(pct, 0.8)}%" title="${esc(title)}"></div>` : "";
   const tick =
@@ -128,8 +130,8 @@ function renderWindowRow(label, entry, fair) {
     <div class="win-row">
       <div class="win-row-head">
         <span class="win-label">${esc(label)}</span>
-        <span class="win-nums"><span class="num lvl-${level}">我 ${esc(fmtQuotaPct(split.mine))}</span><span class="muted"> · 全车 ${esc(
-          fmtQuotaPct(split.used)
+        <span class="win-nums"><span class="num acct-${acctLevel}">已用 ${esc(fmtQuotaPct(split.used))}</span><span class="muted"> · 剩 ${esc(
+          fmtQuotaPct(split.remaining)
         )}</span></span>
       </div>
       <div class="stack-track">
@@ -139,9 +141,9 @@ function renderWindowRow(label, entry, fair) {
         ${tick}
       </div>
       <div class="win-row-foot muted">
-        <span>还剩 ${esc(fmtQuotaPct(split.remaining))}${
-          split.unreported > 0 ? ` · 其中 ${esc(fmtQuotaPct(split.unreported))} 没人上报` : ""
-        }</span>
+        <span><span class="lvl-${level}">我 ${esc(fmtQuotaPct(split.mine))}</span>${
+          split.others > 0 ? ` · 其他车位 ${esc(fmtQuotaPct(split.others))}` : ""
+        }${split.unreported > 0 ? ` · 没人上报 ${esc(fmtQuotaPct(split.unreported))}` : ""}</span>
         <span>${esc(resetIn || "")}</span>
       </div>
     </div>`;
@@ -403,7 +405,7 @@ function render() {
           ${heroHtml}
           <section class="card">
             <div class="card-head">
-              <span class="card-title">车队额度</span>
+              <span class="card-title">账号总额度</span>
               ${fair > 0 ? `<span class="muted">${esc(seatLimit)} 人车 · 每人份额 ${esc(fmtQuotaPct(fair))}</span>` : ""}
             </div>
             ${soloNote}

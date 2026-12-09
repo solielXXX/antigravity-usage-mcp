@@ -193,6 +193,11 @@ html, body {
 .num.lvl-ok { color: var(--agm-text); }
 .num.lvl-near { color: var(--agm-near); }
 .num.lvl-over { color: var(--agm-over); }
+.num.acct-ok { color: var(--agm-text); }
+.num.acct-near { color: var(--agm-near); }
+.num.acct-over { color: var(--agm-over); }
+.win-row-foot .lvl-near { color: var(--agm-near); font-weight: 600; }
+.win-row-foot .lvl-over { color: var(--agm-over); font-weight: 600; }
 
 .legend { display: flex; flex-wrap: wrap; gap: 4px 12px; font-size: 10.5px; color: var(--agm-text-3); }
 .legend span { display: inline-flex; align-items: center; gap: 5px; }
