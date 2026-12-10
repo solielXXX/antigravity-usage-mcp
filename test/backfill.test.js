@@ -1,0 +1,165 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import http from "node:http";
+import os from "node:os";
+import path from "node:path";
+
+import { UsageReporterService, loadReporterConfig } from "../src/reporter.js";
+import { loadStateFile } from "../src/scanner.js";
+
+const DAY = 86_400_000;
+
+function line(i, msAgo) {
+  return JSON.stringify({
+    model: "gemini-4-neon",
+    usage: { input_tokens: 1000 + i, output_tokens: 500 },
+    created_at: new Date(Date.now() - msAgo).toISOString(),
+  });
+}
+
+async function startBackend({ reportPlan = [] } = {}) {
+  const reports = [];
+  let call = 0;
+  const server = http.createServer((req, res) => {
+    let body = "";
+    req.on("data", (c) => (body += c));
+    req.on("end", () => {
+      const url = (req.url || "").split("?")[0];
+      const send = (status, obj) => {
+        res.writeHead(status, { "Content-Type": "application/json" });
+        res.end(JSON.stringify(obj));
+      };
+      if (url === "/api/client-config") return send(200, { ok: true, bound_email_hash: null });
+      if (url === "/api/report") {
+        const parsed = JSON.parse(body);
+        const status = parsed.backfill ? reportPlan[call++] ?? 200 : 200;
+        const turns = parsed.records.reduce((s, r) => s + r.turns, 0);
+        reports.push({ status, backfill: Boolean(parsed.backfill), key: req.headers["idempotency-key"], turns });
+        return send(status, status === 200 ? { ok: true, accepted: parsed.records.length, dropped: 0 } : { detail: "boom" });
+      }
+      return send(200, { ok: true });
+    });
+  });
+  await new Promise((r) => server.listen(0, "127.0.0.1", r));
+  return { url: `http://127.0.0.1:${server.address().port}`, reports, close: () => new Promise((r) => server.close(r)) };
+}
+
+function setup(state = null) {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "agm-bf-"));
+  const logDir = path.join(root, "logs");
+  fs.mkdirSync(logDir);
+  const stateFile = path.join(root, "state.json");
+  if (state) fs.writeFileSync(stateFile, JSON.stringify(state));
+  return { root, logDir, stateFile, transcript: path.join(logDir, "transcript.jsonl") };
+}
+
+function service(url, dirs) {
+  return new UsageReporterService(
+    loadReporterConfig({
+      serverUrl: url,
+      apiToken: "agm_test",
+      logDirs: [dirs.logDir],
+      stateFile: dirs.stateFile,
+      statusCacheFile: path.join(dirs.root, "status-cache.json"),
+      syncOfficialQuota: false,
+      appStoragePath: path.join(dirs.root, "missing_app_storage.json"),
+      cliLogPath: path.join(dirs.root, "missing_cli.log"),
+    })
+  );
+}
+
+test("a fresh install backfills the last 7 days once, and normal reports carry on after it", async () => {
+  const backend = await startBackend();
+  const dirs = setup();
+  try {
+    // History on disk before the install: 3 days ago (kept) and 10 days ago (too old).
+    fs.writeFileSync(dirs.transcript, [line(1, 3 * DAY), line(2, 3 * DAY - 60_000), line(3, 10 * DAY)].join("\n") + "\n");
+    const svc = service(backend.url, dirs);
+
+    const preview = await svc.backfillNow({ dryRun: true });
+    assert.equal(preview.ok, true);
+    assert.equal(preview.total_turns, 2);
+    assert.equal(backend.reports.length, 0, "a preview uploads nothing");
+
+    const res = await svc.backfillNow();
+    assert.equal(res.ok, true, res.error);
+    assert.equal(res.reported, true);
+    assert.equal(res.total_turns, 2);
+    const sent = backend.reports.filter((r) => r.backfill);
+    assert.equal(sent.length, 1);
+    assert.equal(sent[0].turns, 2);
+    assert.ok(sent[0].key.startsWith("backfill-"));
+    // The first normal run that marked the history uploaded none of it.
+    assert.equal(backend.reports.filter((r) => !r.backfill).length, 0);
+    const st = loadStateFile(dirs.stateFile);
+    assert.ok(st.backfill_done_at);
+    assert.equal(st.backfill_batch_id, undefined);
+
+    const again = await svc.backfillNow();
+    assert.equal(again.ok, false);
+    assert.match(again.error, /已经/);
+    assert.equal(backend.reports.filter((r) => r.backfill).length, 1);
+
+    // New use after the install goes through normal reports, not the backfill.
+    fs.appendFileSync(dirs.transcript, line(4, 0) + "\n");
+    const normal = await svc.reportNow({ waitForQuotaSync: false });
+    assert.equal(normal.ok, true);
+    assert.deepEqual(
+      backend.reports.filter((r) => !r.backfill).map((r) => r.turns),
+      [1]
+    );
+  } finally {
+    await backend.close();
+  }
+});
+
+test("a computer upgraded from an older version cannot backfill", async () => {
+  const backend = await startBackend();
+  const dirs = setup({ version: 1, files: {}, baseline_at: new Date(Date.now() - DAY).toISOString() });
+  try {
+    fs.writeFileSync(dirs.transcript, line(1, 2 * DAY) + "\n");
+    const res = await service(backend.url, dirs).backfillNow();
+    assert.equal(res.ok, false);
+    assert.match(res.error, /旧版本/);
+    assert.equal(backend.reports.length, 0);
+  } finally {
+    await backend.close();
+  }
+});
+
+test("a failed backfill is retried with the same Idempotency-Key", async () => {
+  const backend = await startBackend({ reportPlan: [500, 200] });
+  const dirs = setup();
+  try {
+    fs.writeFileSync(dirs.transcript, line(1, 2 * DAY) + "\n");
+    const svc = service(backend.url, dirs);
+    const first = await svc.backfillNow();
+    assert.equal(first.ok, false);
+    assert.ok(loadStateFile(dirs.stateFile).backfill_batch_id);
+    const second = await svc.backfillNow();
+    assert.equal(second.ok, true, second.error);
+    const keys = backend.reports.filter((r) => r.backfill).map((r) => r.key);
+    assert.equal(keys.length, 2);
+    assert.equal(keys[0], keys[1]);
+  } finally {
+    await backend.close();
+  }
+});
+
+test("a server that already has this device's backfill stops further attempts", async () => {
+  const backend = await startBackend({ reportPlan: [409] });
+  const dirs = setup();
+  try {
+    fs.writeFileSync(dirs.transcript, line(1, 2 * DAY) + "\n");
+    const svc = service(backend.url, dirs);
+    const res = await svc.backfillNow();
+    assert.equal(res.ok, false);
+    assert.ok(loadStateFile(dirs.stateFile).backfill_done_at);
+    const again = await svc.backfillNow();
+    assert.equal(again.ok, false);
+    assert.equal(backend.reports.filter((r) => r.backfill).length, 1);
+  } finally {
+    await backend.close();
+  }
+});

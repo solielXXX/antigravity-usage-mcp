@@ -13,6 +13,7 @@ import {
   loadStateFile,
   resolveLogDirs,
   saveStateFile,
+  scanHistory,
   scanIncremental,
   utcNowIso,
 } from "./scanner.js";
@@ -48,6 +49,8 @@ import {
 export const CLIENT_VERSION = "2.2.0";
 export const CLIENT_TYPE = "mcp-node";
 export const DEFAULT_ACCOUNT_POLL_INTERVAL = 15;
+/** How far back a one-time backfill reaches (one weekly quota window). */
+const BACKFILL_DAYS = 7;
 const DISCOVERY_TTL_MS = 10 * 60 * 1000;
 
 export function loadReporterConfig(overrides = {}, env = process.env) {
@@ -460,6 +463,120 @@ export class UsageReporterService {
       return await runPromise;
     } finally {
       if (this._inFlight === runPromise) this._inFlight = null;
+    }
+  }
+
+  /**
+   * One-time upload of what this computer used in the last `days` days before the plugin
+   * was installed here (the first run marks that history and never uploads it).
+   *
+   * Safe to run once per computer: only a fresh install qualifies (an upgraded state may
+   * have uploaded older history), the server keeps only rows older than anything this
+   * device reported and refuses a second backfill from the same device. Account check:
+   * Orca / other agy folders by their own login logs; Desktop / CLI history cannot be
+   * checked line by line, so it counts only while that surface is signed in to the
+   * carpool account now.
+   */
+  async backfillNow({ dryRun = false, days = BACKFILL_DAYS } = {}) {
+    const fail = (error, extra = {}) => ({ ok: false, dry_run: Boolean(dryRun), backfill: true, error, ...extra });
+    if (!dryRun && !this.config.apiToken) return fail("未配置 USAGE_API_TOKEN，无法补报");
+
+    let st = loadStateFile(this.config.stateFile);
+    if (st.backfill_done_at) return fail(`这台电脑已经在 ${st.backfill_done_at} 补报过一次，不能再补`);
+    if (st.baseline_at && !st.baseline_fresh) {
+      return fail("这台电脑的插件是从旧版本升级来的，安装前的用量可能已经报过，为避免重复不能补报");
+    }
+    if (!st.baseline_at && !dryRun) {
+      // Never ran here yet: run once so history and normal reports split at one moment.
+      const first = await this.reportNow();
+      if (!first.ok) return fail(`第一次上报失败：${first.error}`);
+      st = loadStateFile(this.config.stateFile);
+      if (!st.baseline_at || !st.baseline_fresh) return fail("这台电脑不是全新安装，不能补报");
+    }
+
+    if (this.config.apiToken) await this.refreshClientConfig({ force: true });
+    if (this.config.apiToken && this._accountBindingUnknown()) {
+      return fail(`无法从服务端获取车队绑定配置（${this._lastClientConfigError || "未知错误"}），稍后再试`);
+    }
+    const boundHash = this.getEffectiveBoundEmailHash();
+    const pollRes = await this.pollAccountState({ persist: false, reportChanges: false });
+    const accountFilter = boundHash
+      ? (surface, ts, filePath) => {
+          if (surface === ORCA_SURFACE || surface === OTHER_AGY_SURFACE) {
+            return isSeparateDataDirRecordAllowed(filePath, ts, boundHash);
+          }
+          if (surface === "desktop") return pollRes.desktop_mode === "carpool";
+          if (surface === "cli") return pollRes.cli_mode === "carpool";
+          return true;
+        }
+      : null;
+
+    const until = st.baseline_at || utcNowIso();
+    const since = new Date(Date.now() - days * 86_400_000).toISOString().replace(/\.\d{3}Z$/, "Z");
+    const scan = scanHistory({ logDirs: this.getScanLogDirs(), since, until, accountFilter });
+    const summary = {
+      since,
+      until,
+      files_with_history: scan.files_with_history,
+      raw_records_parsed: scan.raw_records_parsed,
+      records_skipped_other_account: scan.records_skipped_other_account,
+      aggregated_buckets: scan.aggregated_buckets,
+      total_turns: scan.total_turns,
+      estimated_equivalent_points: scan.estimated_equivalent_points,
+      models: scan.models,
+      account_filter_enabled: Boolean(boundHash),
+      account_modes: { desktop: pollRes.desktop_mode, cli: pollRes.cli_mode },
+    };
+    if (dryRun) return { ok: true, dry_run: true, backfill: true, reported: false, ...summary };
+    if (scan.aggregated_records.length === 0) {
+      return { ok: true, dry_run: false, backfill: true, reported: false, accepted: 0, ...summary };
+    }
+
+    const release = await acquireStateLock(this.config.stateFile, { waitMs: this._lockWaitMs() });
+    if (!release) return fail("插件正在上报，稍后再试");
+    try {
+      const cur = loadStateFile(this.config.stateFile);
+      // Kept until the server confirms, so a retry after a lost response is counted once.
+      if (!cur.backfill_batch_id) {
+        cur.backfill_batch_id = `backfill-${crypto.randomUUID()}`;
+        saveStateFile(this.config.stateFile, cur);
+      }
+      const body = {
+        device_name: this.config.deviceName,
+        client_type: this.config.clientType,
+        client_version: CLIENT_VERSION,
+        backfill: true,
+        refresh_heartbeat: false,
+        records: scan.aggregated_records,
+      };
+      let res;
+      try {
+        res = await this._postReport(body, cur.backfill_batch_id);
+      } catch (err) {
+        if (err?.status === 409) {
+          const done = loadStateFile(this.config.stateFile);
+          done.backfill_done_at = utcNowIso();
+          delete done.backfill_batch_id;
+          saveStateFile(this.config.stateFile, done);
+          return fail(err?.body?.detail || "这台电脑已经补报过一次，不能再补", summary);
+        }
+        return fail(`补报失败（可以稍后重试）：${err?.message || String(err)}`, summary);
+      }
+      const done = loadStateFile(this.config.stateFile);
+      done.backfill_done_at = utcNowIso();
+      delete done.backfill_batch_id;
+      saveStateFile(this.config.stateFile, done);
+      return {
+        ok: true,
+        dry_run: false,
+        backfill: true,
+        reported: true,
+        accepted: Number(res?.accepted || 0),
+        dropped: Number(res?.dropped || 0),
+        ...summary,
+      };
+    } finally {
+      release();
     }
   }
 
