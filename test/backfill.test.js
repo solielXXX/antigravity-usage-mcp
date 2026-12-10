@@ -38,7 +38,7 @@ async function startBackend({ reportPlan = [], backfillSince = null, joinedAt = 
         const parsed = JSON.parse(body);
         const status = parsed.backfill ? reportPlan[call++] ?? 200 : 200;
         const turns = parsed.records.reduce((s, r) => s + r.turns, 0);
-        reports.push({ status, backfill: Boolean(parsed.backfill), key: req.headers["idempotency-key"], turns });
+        reports.push({ status, backfill: Boolean(parsed.backfill), upgraded: Boolean(parsed.backfill_upgraded), key: req.headers["idempotency-key"], turns });
         return send(status, status === 200 ? { ok: true, accepted: parsed.records.length, dropped: 0 } : { detail: "boom" });
       }
       return send(200, { ok: true });
@@ -117,15 +117,23 @@ test("a fresh install backfills the last 7 days once, and normal reports carry o
   }
 });
 
-test("a computer upgraded from an older version cannot backfill", async () => {
+test("a computer upgraded from an older version backfills only by hand, flagged for the server", async () => {
   const backend = await startBackend();
   const dirs = setup({ version: 1, files: {}, baseline_at: new Date(Date.now() - DAY).toISOString() });
   try {
     fs.writeFileSync(dirs.transcript, line(1, 2 * DAY) + "\n");
-    const res = await service(backend.url, dirs).backfillNow();
-    assert.equal(res.ok, false);
-    assert.match(res.error, /旧版本/);
+    const svc = service(backend.url, dirs);
+    const auto = await svc.backfillNow({ auto: true });
+    assert.equal(auto.ok, false);
+    assert.match(auto.error, /旧版本/);
     assert.equal(backend.reports.length, 0);
+
+    const res = await svc.backfillNow();
+    assert.equal(res.ok, true, res.error);
+    assert.equal(res.upgraded, true);
+    const sent = backend.reports.filter((r) => r.backfill);
+    assert.equal(sent.length, 1);
+    assert.equal(sent[0].upgraded, true, "the server cuts off at the member's first report");
   } finally {
     await backend.close();
   }

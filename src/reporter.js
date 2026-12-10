@@ -541,8 +541,12 @@ export class UsageReporterService {
 
     let st = loadStateFile(this.config.stateFile);
     if (st.backfill_done_at) return fail(`这台电脑已经在 ${st.backfill_done_at} 补报过一次，不能再补`);
-    if (st.baseline_at && !st.baseline_fresh) {
-      return fail("这台电脑的插件是从旧版本升级来的，安装前的用量可能已经报过，为避免重复不能补报");
+    // Upgraded from an older plugin: its earlier reports may carry another name and no
+    // device id, so the server only keeps what is older than this member's first report
+    // from any computer. Only when asked for by hand.
+    const upgraded = Boolean(st.baseline_at && !st.baseline_fresh);
+    if (upgraded && auto) {
+      return fail("这台电脑的插件是从旧版本升级来的，不会自动补报；需要的话运行 antigravity-usage-mcp --backfill");
     }
     if (!st.baseline_at && !dryRun) {
       // Never ran here yet: run once so history and normal reports split at one moment.
@@ -618,6 +622,7 @@ export class UsageReporterService {
       account_modes: { desktop: pollRes.desktop_mode, cli: pollRes.cli_mode },
       scopes: sendScopes,
       waiting_scopes: waitingScopes,
+      upgraded,
     };
     if (dryRun) return { ok: true, dry_run: true, backfill: true, reported: false, ...summary };
     if (sendScopes.length === 0) {
@@ -661,6 +666,7 @@ export class UsageReporterService {
         client_version: CLIENT_VERSION,
         backfill: true,
         backfill_scopes: sendScopes,
+        backfill_upgraded: upgraded,
         refresh_heartbeat: false,
         records: scan.aggregated_records,
       };
