@@ -254,11 +254,11 @@ function render() {
       </section>`;
   }
 
-  // Only one seat reporting: everything the car used lands on that seat.
+  // Only one seat reporting: other people's use can only show up as "nobody reported".
   const reportingSeats = seats.length;
   const soloNote =
     qs && seatLimit > 1 && reportingSeats <= 1
-      ? `<div class="note">目前只有你在上报，全车用掉的额度都会算在你名下。车友装上插件后才分得准。</div>`
+      ? `<div class="note">目前只有你在上报。你没在用、额度却在减少的那部分算作“没人上报”，不会记到你头上；车友装上插件后才能分清是谁。</div>`
       : "";
 
   // ---- Pools: car total, with my part highlighted.
