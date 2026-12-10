@@ -418,6 +418,22 @@ export class UsageReporterService {
     return pollRes;
   }
 
+  /**
+   * Which account Desktop and the CLI are signed in with right now, compared with this
+   * seat's bound carpool email (only modes, never an email). Used by the install command
+   * to warn when usage on this computer would not be counted.
+   */
+  async checkSignedInAccount() {
+    if (!this.config.apiToken) return { ok: false, error: "没有配置 Token" };
+    const cfg = await this.refreshClientConfig({ force: true });
+    if (!cfg && !this._clientConfigResolved) {
+      return { ok: false, error: this._lastClientConfigError || "连不上服务端" };
+    }
+    if (!this.getEffectiveBoundEmailHash()) return { ok: true, bound: false };
+    const res = await this.pollAccountState({ persist: false, reportChanges: false });
+    return { ok: true, bound: true, desktop_mode: res.desktop_mode, cli_mode: res.cli_mode };
+  }
+
   start() {
     if (this._running) return;
     this._running = true;
@@ -527,13 +543,19 @@ export class UsageReporterService {
     }
     const boundHash = this.getEffectiveBoundEmailHash();
     const pollRes = await this.pollAccountState({ persist: false, reportChanges: false });
+    // Desktop / CLI history that is left out only because that surface is not on the carpool
+    // account right now (signed out, or the wrong account).
+    let skippedSurfaceRecords = 0;
     const accountFilter = boundHash
       ? (surface, ts, filePath) => {
           if (surface === ORCA_SURFACE || surface === OTHER_AGY_SURFACE) {
             return isSeparateDataDirRecordAllowed(filePath, ts, boundHash);
           }
-          if (surface === "desktop") return pollRes.desktop_mode === "carpool";
-          if (surface === "cli") return pollRes.cli_mode === "carpool";
+          if (surface === "desktop" || surface === "cli") {
+            const allowed = (surface === "desktop" ? pollRes.desktop_mode : pollRes.cli_mode) === "carpool";
+            if (!allowed) skippedSurfaceRecords += 1;
+            return allowed;
+          }
           return true;
         }
       : null;
@@ -542,6 +564,14 @@ export class UsageReporterService {
     const fallbackSince = new Date(Date.now() - days * 86_400_000).toISOString().replace(/\.\d{3}Z$/, "Z");
     const since = this._backfillSince && Number.isFinite(Date.parse(this._backfillSince)) ? this._backfillSince : fallbackSince;
     const scan = scanHistory({ logDirs: this.getScanLogDirs(), since, until, accountFilter });
+    if (!dryRun && skippedSurfaceRecords > 0 && pollRes.desktop_mode !== "carpool" && pollRes.cli_mode !== "carpool") {
+      // Neither Desktop nor the CLI is on the carpool account right now, so their history
+      // cannot be told apart. Wait instead of using up this computer's one backfill.
+      return fail("桌面版和命令行现在都没登录车队号，先不补报；换成车队号以后插件会自动补报", {
+        deferred: true,
+        records_waiting: skippedSurfaceRecords,
+      });
+    }
     const summary = {
       since,
       until,

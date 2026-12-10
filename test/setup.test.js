@@ -246,10 +246,11 @@ test("CLI setup calls GET /api/my-usage for connectivity check and prints summar
       "240",
       "--config-path",
       configPath,
-    ]);
+    ], { HOME: tmpDir });
 
     assert.equal(okRes.code, 0, `stderr was: ${okRes.stderr}`);
-    assert.equal(mock.calls.length, 1);
+    // One connectivity check; after it the install checks the signed-in account and backfills.
+    assert.equal(mock.calls.filter((c) => c.url.startsWith("/api/my-usage")).length, 1);
     assert.equal(mock.calls[0].method, "GET");
     assert.ok(mock.calls[0].url.startsWith("/api/my-usage"));
     assert.equal(mock.calls[0].token, "agm_valid_demo_token");
