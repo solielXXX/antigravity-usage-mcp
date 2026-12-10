@@ -248,6 +248,11 @@ function parseAuthEventsFromLog(logPath) {
   return events;
 }
 
+/** Sign-in events in one agy log file, oldest first: [{ ts, emailHash }] (cached by size and time). */
+export function readAgyLogAuthEvents(logPath) {
+  return parseAuthEventsFromLog(logPath);
+}
+
 /** Sign-in events of one agy data folder, oldest first: [{ ts, emailHash }]. */
 export function readAgyDataDirAuthTimeline(dataDir) {
   const logDir = path.join(dataDir, "log");

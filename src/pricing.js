@@ -220,6 +220,9 @@ export function calculateEquivalentPoints({
   cacheReadTokens = 0,
   thinkingLevel = null,
   pricingConfig = null,
+  // Real token counts already include the hidden reasoning in outputTokens; the
+  // thinking-level multiplier only applies to tokens estimated from text length.
+  estimated = true,
 } = {}) {
   const cfg = pricingConfig || DEFAULT_PRICING;
   const modelsCfg = cfg.models || DEFAULT_PRICING.models;
@@ -247,6 +250,9 @@ export function calculateEquivalentPoints({
   if (thinkTok > 0) {
     appliedMultiplier = 1.0;
     effectiveOutputTokens = outTok + thinkTok;
+  } else if (!estimated) {
+    appliedMultiplier = 1.0;
+    effectiveOutputTokens = outTok;
   } else {
     appliedMultiplier = Number(multipliers[resolvedThinking || ""] ?? 1.0);
     effectiveOutputTokens = outTok * appliedMultiplier;

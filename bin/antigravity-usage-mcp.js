@@ -106,6 +106,10 @@ function formatBackfillOutput(res) {
     if (res.dropped) lines.push(`其中有 ${res.dropped} 条记录在上车前、太久以前或已经报过，服务端没有收。`);
   }
   for (const m of (res.models || []).slice(0, 5)) lines.push(`  · ${fmtModelName(m.model)}：${m.turns} 轮`);
+  const waitingLabels = (res.waiting_scopes || []).map((sc) => ({ desktop: "桌面版", cli: "命令行" })[sc]).filter(Boolean);
+  if (!res.dry_run && waitingLabels.length > 0) {
+    lines.push(`${waitingLabels.join("和")}现在没登录车队号，这部分先不补；换成车队号以后插件会自动补。`);
+  }
   if (res.records_skipped_other_account > 0) {
     lines.push(`另有 ${res.records_skipped_other_account} 条不是用车队号的对话，不会补报。`);
   }

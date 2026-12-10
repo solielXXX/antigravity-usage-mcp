@@ -887,6 +887,7 @@ function summarizeRecords(parsedRecords) {
       thinkingTokens: rec.thinking_tokens,
       cacheReadTokens: rec.cache_read_tokens,
       thinkingLevel: rec.thinking_level,
+      estimated: Boolean(rec.estimated),
     });
     estPoints += calc.equivalent_points;
 
