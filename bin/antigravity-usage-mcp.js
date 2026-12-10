@@ -55,19 +55,40 @@ function nextArgValue(argv, index, flagName) {
   return argv[index + 1];
 }
 
+async function setupBackfillLine(opts) {
+  try {
+    const config = loadReporterConfig({
+      serverUrl: opts.serverUrl,
+      apiToken: opts.apiToken,
+      statusCacheFile: opts.statusCacheFile,
+      clientType: "cli-node",
+    });
+    const svc = new UsageReporterService(config);
+    const res = await svc.backfillNow({ auto: true });
+    if (!res.ok) {
+      // Upgrades and repeat installs land here; the running plugin retries real failures.
+      return `（补报：${res.error}）`;
+    }
+    return formatBackfillOutput(res);
+  } catch (err) {
+    return `（补报暂时没完成，插件在反重力里启动后会自动再试：${err?.message || String(err)}）`;
+  }
+}
+
 function formatBackfillOutput(res) {
   if (!res.ok) return `补报没有完成：${res.error}`;
   const lines = [];
   const turns = Number(res.total_turns || 0);
-  const range = res.since && res.until ? `（${res.since.slice(0, 16).replace("T", " ")} 到 ${res.until.slice(0, 16).replace("T", " ")}，UTC）` : "";
+  const period = res.joined_at ? `上车（${String(res.joined_at).slice(0, 10)}）以来、装插件之前` : "装插件前 7 天里";
   if (res.dry_run) {
     lines.push(`=== 补报预览（没有上传） ===`);
-    lines.push(`装插件前找到 ${turns} 轮对话${range}，分布在 ${res.files_with_history || 0} 个对话里。`);
+    lines.push(`${period}找到 ${turns} 轮对话，分布在 ${res.files_with_history || 0} 个对话里。`);
   } else if (!res.reported) {
-    lines.push(`装插件前的 7 天里没找到可以补报的对话${range}。`);
+    lines.push(`${period}这台电脑没有要补报的对话。`);
   } else {
     lines.push(`=== 补报完成 ===`);
-    lines.push(`补报了 ${turns} 轮对话${range}，服务端收下 ${res.accepted} 条${res.dropped ? `，跳过 ${res.dropped} 条（太旧或和已上报的重叠）` : ""}。`);
+    lines.push(`补报了${period}的 ${turns} 轮对话。`);
+    if (res.dropped) lines.push(`其中有 ${res.dropped} 条记录在上车前、太久以前或已经报过，服务端没有收。`);
   }
   for (const m of (res.models || []).slice(0, 5)) lines.push(`  · ${fmtModelName(m.model)}：${m.turns} 轮`);
   if (res.records_skipped_other_account > 0) {
@@ -232,7 +253,7 @@ function printHelp(subcommand = null) {
       "  antigravity-usage-mcp --dry-run       仅本地扫描估算增量（不上报、不改状态文件）",
       "  antigravity-usage-mcp --once          执行一次本地增量上报（无新增时发送心跳）",
       "  antigravity-usage-mcp --my-usage      先同步再打印本人的中文额度报告",
-      "  antigravity-usage-mcp --backfill      补报这台电脑装插件前 7 天的用量（每台电脑只能一次；加 --dry-run 先看会补多少）",
+      "  antigravity-usage-mcp --backfill      补报这台电脑上车以来、装插件前的用量（新装时会自动补；每台电脑只能一次；加 --dry-run 先看会补多少）",
       "",
       "常用参数与环境变量 / Options & Environment Variables:",
       "  --server, --server-url <URL>   对应 USAGE_SERVER_URL（运行模式默认 http://127.0.0.1:8787）",
@@ -336,6 +357,9 @@ async function main() {
 
       if (!result.skipVerify && result.verification && !result.verification.ok) {
         process.exitCode = 1;
+      } else if (!opts.json && !opts.legacyMcpOnly) {
+        // New install: bring in what this computer used since joining the car, once.
+        process.stdout.write(await setupBackfillLine(opts) + "\n");
       }
     } catch (err) {
       process.stderr.write(`安装配置失败：${err?.message || String(err)}\n`);

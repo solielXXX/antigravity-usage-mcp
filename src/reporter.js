@@ -102,6 +102,9 @@ export function loadReporterConfig(overrides = {}, env = process.env) {
     overrides.syncOfficialQuota !== undefined
       ? Boolean(overrides.syncOfficialQuota)
       : parseBoolEnv(env.USAGE_SYNC_OFFICIAL_QUOTA, true);
+  // A fresh install backfills its pre-install usage (since the member's join date) on its own.
+  const autoBackfill =
+    overrides.autoBackfill !== undefined ? Boolean(overrides.autoBackfill) : parseBoolEnv(env.USAGE_AUTO_BACKFILL, true);
   const quotaSyncRaw =
     overrides.quotaSyncInterval ?? env.USAGE_QUOTA_SYNC_INTERVAL ?? String(DEFAULT_QUOTA_SYNC_INTERVAL);
   const quotaSyncInterval = Math.max(10, parseInt(String(quotaSyncRaw), 10) || DEFAULT_QUOTA_SYNC_INTERVAL);
@@ -123,6 +126,7 @@ export function loadReporterConfig(overrides = {}, env = process.env) {
     appStoragePath,
     cliLogPath,
     syncOfficialQuota,
+    autoBackfill,
     quotaSyncInterval,
     agyBinPath,
   };
@@ -262,6 +266,8 @@ export class UsageReporterService {
       this._lastClientConfigError = null;
       this._lastClientConfigFetchMs = Date.now();
       this._serverBoundEmailHash = normalizeEmailHash(data?.bound_email_hash);
+      this._backfillSince = typeof data?.backfill_since === "string" ? data.backfill_since : null;
+      this._joinedAt = typeof data?.joined_at === "string" ? data.joined_at : null;
       return data;
     } catch (err) {
       if (err?.status === 404) {
@@ -417,11 +423,16 @@ export class UsageReporterService {
     this._running = true;
     this.startedAt = utcNowIso();
 
-    // Run an initial report asynchronously without blocking MCP handshake.
-    this.reportNow({ dryRun: false, waitForQuotaSync: false }).catch(() => {});
+    // Run an initial report asynchronously without blocking MCP handshake; a new install
+    // then backfills its pre-install usage on its own.
+    this.reportNow({ dryRun: false, waitForQuotaSync: false })
+      .then(() => this.autoBackfillIfDue())
+      .catch(() => {});
 
     this._timer = setInterval(() => {
-      this.reportNow({ dryRun: false, waitForQuotaSync: false }).catch(() => {});
+      this.reportNow({ dryRun: false, waitForQuotaSync: false })
+        .then(() => this.autoBackfillIfDue())
+        .catch(() => {});
     }, this.config.pollInterval * 1000);
     if (typeof this._timer.unref === "function") {
       this._timer.unref();
@@ -467,8 +478,24 @@ export class UsageReporterService {
   }
 
   /**
-   * One-time upload of what this computer used in the last `days` days before the plugin
-   * was installed here (the first run marks that history and never uploads it).
+   * Backfill on its own once, on a fresh install only. Retried at most every 30 minutes
+   * while it fails (e.g. offline); a computer that cannot backfill is left alone.
+   */
+  async autoBackfillIfDue({ now = Date.now() } = {}) {
+    if (!this.config.apiToken || !this.config.autoBackfill) return null;
+    const st = loadStateFile(this.config.stateFile);
+    if (!st.baseline_fresh || st.backfill_done_at) return null;
+    if (this._lastAutoBackfillAt && now - this._lastAutoBackfillAt < 30 * 60 * 1000) return null;
+    this._lastAutoBackfillAt = now;
+    const res = await this.backfillNow({ auto: true });
+    this.lastBackfill = res;
+    return res;
+  }
+
+  /**
+   * One-time upload of what this computer used before the plugin was installed here (the
+   * first run marks that history and never uploads it): from the member's join date, as
+   * the server's client-config says, or the last `days` days on older servers.
    *
    * Safe to run once per computer: only a fresh install qualifies (an upgraded state may
    * have uploaded older history), the server keeps only rows older than anything this
@@ -477,7 +504,7 @@ export class UsageReporterService {
    * checked line by line, so it counts only while that surface is signed in to the
    * carpool account now.
    */
-  async backfillNow({ dryRun = false, days = BACKFILL_DAYS } = {}) {
+  async backfillNow({ dryRun = false, days = BACKFILL_DAYS, auto = false } = {}) {
     const fail = (error, extra = {}) => ({ ok: false, dry_run: Boolean(dryRun), backfill: true, error, ...extra });
     if (!dryRun && !this.config.apiToken) return fail("未配置 USAGE_API_TOKEN，无法补报");
 
@@ -512,11 +539,13 @@ export class UsageReporterService {
       : null;
 
     const until = st.baseline_at || utcNowIso();
-    const since = new Date(Date.now() - days * 86_400_000).toISOString().replace(/\.\d{3}Z$/, "Z");
+    const fallbackSince = new Date(Date.now() - days * 86_400_000).toISOString().replace(/\.\d{3}Z$/, "Z");
+    const since = this._backfillSince && Number.isFinite(Date.parse(this._backfillSince)) ? this._backfillSince : fallbackSince;
     const scan = scanHistory({ logDirs: this.getScanLogDirs(), since, until, accountFilter });
     const summary = {
       since,
       until,
+      joined_at: this._joinedAt || null,
       files_with_history: scan.files_with_history,
       raw_records_parsed: scan.raw_records_parsed,
       records_skipped_other_account: scan.records_skipped_other_account,
@@ -529,6 +558,10 @@ export class UsageReporterService {
     };
     if (dryRun) return { ok: true, dry_run: true, backfill: true, reported: false, ...summary };
     if (scan.aggregated_records.length === 0) {
+      // Nothing from before the install: done, so it is not looked for again on every start.
+      const done = loadStateFile(this.config.stateFile);
+      done.backfill_done_at = utcNowIso();
+      saveStateFile(this.config.stateFile, done);
       return { ok: true, dry_run: false, backfill: true, reported: false, accepted: 0, ...summary };
     }
 

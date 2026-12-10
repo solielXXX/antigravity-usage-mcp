@@ -18,7 +18,7 @@ function line(i, msAgo) {
   });
 }
 
-async function startBackend({ reportPlan = [] } = {}) {
+async function startBackend({ reportPlan = [], backfillSince = null, joinedAt = null } = {}) {
   const reports = [];
   let call = 0;
   const server = http.createServer((req, res) => {
@@ -30,7 +30,9 @@ async function startBackend({ reportPlan = [] } = {}) {
         res.writeHead(status, { "Content-Type": "application/json" });
         res.end(JSON.stringify(obj));
       };
-      if (url === "/api/client-config") return send(200, { ok: true, bound_email_hash: null });
+      if (url === "/api/client-config") {
+        return send(200, { ok: true, bound_email_hash: null, backfill_since: backfillSince, joined_at: joinedAt });
+      }
       if (url === "/api/report") {
         const parsed = JSON.parse(body);
         const status = parsed.backfill ? reportPlan[call++] ?? 200 : 200;
@@ -161,5 +163,56 @@ test("a server that already has this device's backfill stops further attempts", 
     assert.equal(backend.reports.filter((r) => r.backfill).length, 1);
   } finally {
     await backend.close();
+  }
+});
+
+
+test("a new install backfills from the join date on its own, once", async () => {
+  const joined = new Date(Date.now() - 10 * DAY);
+  const backend = await startBackend({ backfillSince: joined.toISOString(), joinedAt: joined.toISOString().slice(0, 10) });
+  const dirs = setup();
+  try {
+    // 9 days ago is after joining (beyond the old 7-day default); 12 days ago is before.
+    fs.writeFileSync(dirs.transcript, [line(1, 9 * DAY), line(2, 2 * DAY), line(3, 12 * DAY)].join("\n") + "\n");
+    const svc = service(backend.url, dirs);
+    await svc.reportNow({ waitForQuotaSync: false }); // first start: marks history
+
+    const res = await svc.autoBackfillIfDue();
+    assert.equal(res.ok, true, res.error);
+    assert.equal(res.total_turns, 2);
+    assert.equal(res.joined_at, joined.toISOString().slice(0, 10));
+    assert.equal(backend.reports.filter((r) => r.backfill).length, 1);
+
+    // Later starts/polls do nothing.
+    assert.equal(await svc.autoBackfillIfDue({ now: Date.now() + 3600_000 }), null);
+    assert.equal(backend.reports.filter((r) => r.backfill).length, 1);
+  } finally {
+    await backend.close();
+  }
+});
+
+test("auto backfill retries a failure only after 30 minutes and skips upgraded computers", async () => {
+  const backend = await startBackend({ reportPlan: [500, 200] });
+  const dirs = setup();
+  try {
+    fs.writeFileSync(dirs.transcript, line(1, 2 * DAY) + "\n");
+    const svc = service(backend.url, dirs);
+    await svc.reportNow({ waitForQuotaSync: false });
+    const t0 = Date.now();
+    assert.equal((await svc.autoBackfillIfDue({ now: t0 })).ok, false);
+    assert.equal(await svc.autoBackfillIfDue({ now: t0 + 60_000 }), null, "no retry within 30 minutes");
+    assert.equal((await svc.autoBackfillIfDue({ now: t0 + 31 * 60_000 })).ok, true);
+  } finally {
+    await backend.close();
+  }
+
+  const backend2 = await startBackend();
+  const old = setup({ version: 1, files: {}, baseline_at: new Date(Date.now() - DAY).toISOString() });
+  try {
+    fs.writeFileSync(old.transcript, line(1, 2 * DAY) + "\n");
+    assert.equal(await service(backend2.url, old).autoBackfillIfDue(), null);
+    assert.equal(backend2.reports.length, 0);
+  } finally {
+    await backend2.close();
   }
 });
