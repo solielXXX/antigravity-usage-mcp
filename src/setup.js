@@ -54,6 +54,31 @@ export function getDefaultPluginDir(homeDir = os.homedir()) {
   return path.join(homeDir, ".gemini", "config", "plugins", PLUGIN_NAME);
 }
 
+/**
+ * Server address and token of the installed plugin, read from the config `setup` wrote,
+ * so commands run by hand in a terminal (e.g. --backfill) need no extra flags.
+ * Returns {} when nothing is installed.
+ */
+export function readInstalledEnv(homeDir = os.homedir()) {
+  const candidates = [
+    [path.join(getDefaultPluginDir(homeDir), "mcp_config.json"), [PLUGIN_MCP_SERVER_KEY, MCP_SERVER_KEY]],
+    [getDefaultMcpConfigPath(homeDir), [MCP_SERVER_KEY]],
+  ];
+  for (const [file, keys] of candidates) {
+    let parsed;
+    try {
+      parsed = JSON.parse(fs.readFileSync(file, "utf8"));
+    } catch {
+      continue;
+    }
+    for (const key of keys) {
+      const env = parsed?.mcpServers?.[key]?.env;
+      if (env && typeof env === "object" && env.USAGE_API_TOKEN) return { ...env };
+    }
+  }
+  return {};
+}
+
 export function getDefaultCliSettingsPath(homeDir = os.homedir()) {
   return path.join(homeDir, ".gemini", "antigravity-cli", "settings.json");
 }

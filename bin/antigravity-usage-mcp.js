@@ -34,12 +34,14 @@ const [
   { fileURLToPath },
   { CLIENT_VERSION, UsageReporterService, formatMyUsageChineseReport, loadReporterConfig },
   { splitLogDirSpec },
+  { fmtModelName },
   { startStdioMcpServer },
-  { formatSetupOutput, formatUninstallOutput, setupMcpConfig, uninstallMcpConfig },
+  { formatSetupOutput, formatUninstallOutput, readInstalledEnv, setupMcpConfig, uninstallMcpConfig },
 ] = await Promise.all([
   import("node:url"),
   import("../src/reporter.js"),
   import("../src/scanner.js"),
+  import("../src/display-format.js"),
   import("../src/mcp-server.js"),
   import("../src/setup.js"),
 ]);
@@ -53,6 +55,28 @@ function nextArgValue(argv, index, flagName) {
   return argv[index + 1];
 }
 
+function formatBackfillOutput(res) {
+  if (!res.ok) return `补报没有完成：${res.error}`;
+  const lines = [];
+  const turns = Number(res.total_turns || 0);
+  const range = res.since && res.until ? `（${res.since.slice(0, 16).replace("T", " ")} 到 ${res.until.slice(0, 16).replace("T", " ")}，UTC）` : "";
+  if (res.dry_run) {
+    lines.push(`=== 补报预览（没有上传） ===`);
+    lines.push(`装插件前找到 ${turns} 轮对话${range}，分布在 ${res.files_with_history || 0} 个对话里。`);
+  } else if (!res.reported) {
+    lines.push(`装插件前的 7 天里没找到可以补报的对话${range}。`);
+  } else {
+    lines.push(`=== 补报完成 ===`);
+    lines.push(`补报了 ${turns} 轮对话${range}，服务端收下 ${res.accepted} 条${res.dropped ? `，跳过 ${res.dropped} 条（太旧或和已上报的重叠）` : ""}。`);
+  }
+  for (const m of (res.models || []).slice(0, 5)) lines.push(`  · ${fmtModelName(m.model)}：${m.turns} 轮`);
+  if (res.records_skipped_other_account > 0) {
+    lines.push(`另有 ${res.records_skipped_other_account} 条不是用车队号的对话，不会补报。`);
+  }
+  if (res.dry_run && turns > 0) lines.push("确认没问题后，去掉 --dry-run 再运行一次就会上传（每台电脑只能补一次）。");
+  return lines.join("\n");
+}
+
 function parseArgs(argv) {
   const opts = {
     command: null, // null | "setup" | "uninstall"
@@ -60,6 +84,7 @@ function parseArgs(argv) {
     once: false,
     myUsage: false,
     fromBeginning: false,
+    backfill: false,
     skipVerify: false,
     legacyMcpOnly: false,
     noStatusLine: false,
@@ -107,6 +132,7 @@ function parseArgs(argv) {
     else if (flag === "--once") opts.once = true;
     else if (flag === "--my-usage") opts.myUsage = true;
     else if (flag === "--from-beginning") opts.fromBeginning = true;
+    else if (flag === "--backfill") opts.backfill = true;
     else if (flag === "--skip-verify") opts.skipVerify = true;
     else if (flag === "--legacy-mcp-only") opts.legacyMcpOnly = true;
     else if (flag === "--no-statusline") opts.noStatusLine = true;
@@ -206,6 +232,7 @@ function printHelp(subcommand = null) {
       "  antigravity-usage-mcp --dry-run       仅本地扫描估算增量（不上报、不改状态文件）",
       "  antigravity-usage-mcp --once          执行一次本地增量上报（无新增时发送心跳）",
       "  antigravity-usage-mcp --my-usage      先同步再打印本人的中文额度报告",
+      "  antigravity-usage-mcp --backfill      补报这台电脑装插件前 7 天的用量（每台电脑只能一次；加 --dry-run 先看会补多少）",
       "",
       "常用参数与环境变量 / Options & Environment Variables:",
       "  --server, --server-url <URL>   对应 USAGE_SERVER_URL（运行模式默认 http://127.0.0.1:8787）",
@@ -348,6 +375,25 @@ async function main() {
     deviceName: opts.deviceName,
     pollInterval: opts.pollInterval,
   };
+
+  if (opts.backfill) {
+    // Run by hand in a terminal: fall back to the installed plugin's server and token.
+    const installed = readInstalledEnv();
+    const config = loadReporterConfig({
+      ...overrides,
+      serverUrl: overrides.serverUrl ?? (process.env.USAGE_SERVER_URL ? undefined : installed.USAGE_SERVER_URL),
+      apiToken: overrides.apiToken ?? (process.env.USAGE_API_TOKEN ? undefined : installed.USAGE_API_TOKEN),
+      deviceName: overrides.deviceName ?? (process.env.USAGE_DEVICE_NAME ? undefined : installed.USAGE_DEVICE_NAME),
+      stateFile: overrides.stateFile ?? (process.env.USAGE_STATE_FILE ? undefined : installed.USAGE_STATE_FILE),
+      clientType: "cli-node",
+    });
+    const svc = new UsageReporterService(config);
+    const res = await svc.backfillNow({ dryRun: opts.dryRun });
+    if (opts.json) process.stdout.write(JSON.stringify(res, null, 2) + "\n");
+    else process.stdout.write(formatBackfillOutput(res) + "\n");
+    if (!res.ok) process.exitCode = 1;
+    return;
+  }
 
   if (opts.dryRun) {
     const config = loadReporterConfig({ ...overrides, clientType: "cli-node" });

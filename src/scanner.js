@@ -756,6 +756,8 @@ export function scanIncremental({
   if (baselineIfFresh && !fromBeginning && !state.baseline_at) {
     baselineThisRun = Object.keys(state.files).length === 0;
     state.baseline_at = utcNowIso();
+    // Only a fresh install may backfill: an upgraded state may have uploaded older history.
+    if (baselineThisRun) state.baseline_fresh = true;
   }
   const baselineParsed = !fromBeginning && state.baseline_at ? Date.parse(state.baseline_at) : NaN;
   const baselineMs = Number.isFinite(baselineParsed) ? baselineParsed : null;
@@ -845,6 +847,23 @@ export function scanIncremental({
     };
   }
 
+  const totals = summarizeRecords(parsedRecords);
+
+  return {
+    files_discovered: selected.length,
+    files_skipped_mirrors: skipped,
+    files_with_new_bytes: filesWithNewBytes,
+    files_baselined: filesBaselined,
+    raw_records_parsed: parsedRecords.length,
+    records_skipped_other_account: recordsSkippedOtherAccount,
+    records_before_baseline: recordsBeforeBaseline,
+    ...totals,
+    new_state: state,
+  };
+}
+
+/** Aggregate parsed records into upload buckets plus totals and a per-model breakdown. */
+function summarizeRecords(parsedRecords) {
   const aggregated = aggregateRecords(parsedRecords);
   let totalInput = 0;
   let totalOutput = 0;
@@ -898,13 +917,6 @@ export function scanIncremental({
   );
 
   return {
-    files_discovered: selected.length,
-    files_skipped_mirrors: skipped,
-    files_with_new_bytes: filesWithNewBytes,
-    files_baselined: filesBaselined,
-    raw_records_parsed: parsedRecords.length,
-    records_skipped_other_account: recordsSkippedOtherAccount,
-    records_before_baseline: recordsBeforeBaseline,
     aggregated_buckets: aggregated.length,
     aggregated_records: aggregated,
     total_turns: totalTurns,
@@ -914,6 +926,52 @@ export function scanIncremental({
     total_cache_read_tokens: totalCache,
     estimated_equivalent_points: Number(estPoints.toFixed(4)),
     models,
-    new_state: state,
+  };
+}
+
+/**
+ * Read history that the first run marked as "before install": every record with
+ * since <= timestamp < until, from the start of every transcript. Offsets are not
+ * touched; this is only for the one-time backfill.
+ */
+export function scanHistory({ logDirs, since, until, accountFilter = null, homeDir = os.homedir() }) {
+  const sinceMs = Date.parse(since);
+  const untilMs = Date.parse(until);
+  const { selected, entries, skipped } = discoverJsonlFiles(logDirs, homeDir);
+  const parsedRecords = [];
+  let recordsSkippedOtherAccount = 0;
+  let recordsOutOfRange = 0;
+  let filesWithHistory = 0;
+  for (const { path: filePath, surface } of entries) {
+    let readRes;
+    try {
+      readRes = readIncrementalJsonlFile(filePath, 0, null);
+    } catch {
+      continue;
+    }
+    let found = false;
+    for (const r of readRes.parsedRecords) {
+      const ts = Date.parse(r.timestamp);
+      if (!Number.isFinite(ts) || ts < sinceMs || ts >= untilMs) {
+        recordsOutOfRange += 1;
+        continue;
+      }
+      if (accountFilter && !accountFilter(surface, r.timestamp, filePath)) {
+        recordsSkippedOtherAccount += 1;
+        continue;
+      }
+      parsedRecords.push(r);
+      found = true;
+    }
+    if (found) filesWithHistory += 1;
+  }
+  return {
+    files_discovered: selected.length,
+    files_skipped_mirrors: skipped,
+    files_with_history: filesWithHistory,
+    raw_records_parsed: parsedRecords.length,
+    records_skipped_other_account: recordsSkippedOtherAccount,
+    records_out_of_range: recordsOutOfRange,
+    ...summarizeRecords(parsedRecords),
   };
 }
