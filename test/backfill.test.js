@@ -97,7 +97,7 @@ test("a fresh install backfills the last 7 days once, and normal reports carry o
     assert.equal(backend.reports.filter((r) => !r.backfill).length, 0);
     const st = loadStateFile(dirs.stateFile);
     assert.ok(st.backfill_done_at);
-    assert.equal(st.backfill_batch_id, undefined);
+    assert.equal(st.backfill_batch, undefined);
 
     const again = await svc.backfillNow();
     assert.equal(again.ok, false);
@@ -139,7 +139,7 @@ test("a failed backfill is retried with the same Idempotency-Key", async () => {
     const svc = service(backend.url, dirs);
     const first = await svc.backfillNow();
     assert.equal(first.ok, false);
-    assert.ok(loadStateFile(dirs.stateFile).backfill_batch_id);
+    assert.ok(loadStateFile(dirs.stateFile).backfill_batch?.id);
     const second = await svc.backfillNow();
     assert.equal(second.ok, true, second.error);
     const keys = backend.reports.filter((r) => r.backfill).map((r) => r.key);
@@ -243,15 +243,26 @@ test("backfill waits while Desktop is on another account, then runs after switch
   try {
     signIn("personal@example.com");
     const waiting = await svc.backfillNow();
-    assert.equal(waiting.ok, false);
-    assert.equal(waiting.deferred, true);
-    assert.equal(loadStateFile(path.join(root, "state.json")).backfill_done_at, undefined, "the one backfill is not used up");
+    // The other parts (CLI, other folders) have nothing to bring in; Desktop waits.
+    assert.equal(waiting.ok, true, waiting.error);
+    assert.deepEqual(waiting.waiting_scopes, ["desktop"]);
+    const st = loadStateFile(path.join(root, "state.json"));
+    assert.equal(st.backfill_done_at, undefined, "Desktop's backfill is not used up");
+    assert.ok(st.backfill_scopes_done.cli && st.backfill_scopes_done.separate && !st.backfill_scopes_done.desktop);
     assert.equal(backend.reports.filter((r) => r.backfill).length, 0);
+
+    // Still on the other account: only Desktop is left, so the attempt is deferred.
+    const again = await svc.backfillNow();
+    assert.equal(again.ok, false);
+    assert.equal(again.deferred, true);
 
     signIn("seat@example.com");
     const done = await svc.autoBackfillIfDue({ now: Date.now() + 31 * 60_000 });
     assert.equal(done.ok, true, done.error);
     assert.equal(done.total_turns, 2);
+    const sent = backend.reports.filter((r) => r.backfill);
+    assert.equal(sent.length, 1);
+    assert.ok(loadStateFile(path.join(root, "state.json")).backfill_done_at, "every part is done now");
   } finally {
     await backend.close();
   }

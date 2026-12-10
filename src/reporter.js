@@ -39,6 +39,8 @@ import {
   quotaShareLevel,
 } from "./display-format.js";
 import { ORCA_SURFACE, OTHER_AGY_SURFACE, discoverAgyDataDirs, isSeparateDataDirRecordAllowed } from "./agy-data-dirs.js";
+import { cliAccountHashAt } from "./cli-auth-timeline.js";
+import { getDeviceId } from "./device-id.js";
 import {
   buildCachePatchFromMyUsage,
   resolveStatusCachePath,
@@ -51,6 +53,9 @@ export const CLIENT_TYPE = "mcp-node";
 export const DEFAULT_ACCOUNT_POLL_INTERVAL = 15;
 /** How far back a one-time backfill reaches (one weekly quota window). */
 const BACKFILL_DAYS = 7;
+// Parts of a computer that are backfilled separately (see backfillNow).
+const BACKFILL_SCOPES = ["separate", "desktop", "cli"];
+const SCOPE_LABELS = { desktop: "桌面版", cli: "命令行", separate: "Orca 等其他程序" };
 const DISCOVERY_TTL_MS = 10 * 60 * 1000;
 
 export function loadReporterConfig(overrides = {}, env = process.env) {
@@ -84,6 +89,7 @@ export function loadReporterConfig(overrides = {}, env = process.env) {
   });
   const deviceName =
     String(overrides.deviceName ?? env.USAGE_DEVICE_NAME ?? os.hostname()).trim() || os.hostname();
+  const deviceId = String(overrides.deviceId ?? "").trim() || null;
   const timeoutMs = Math.max(2000, Number(overrides.timeoutMs ?? 15000));
   const clientType = String(overrides.clientType ?? CLIENT_TYPE);
 
@@ -127,6 +133,7 @@ export function loadReporterConfig(overrides = {}, env = process.env) {
     cliLogPath,
     syncOfficialQuota,
     autoBackfill,
+    deviceId,
     quotaSyncInterval,
     agyBinPath,
   };
@@ -418,6 +425,14 @@ export class UsageReporterService {
     return pollRes;
   }
 
+  /** This computer's stable id (see device-id.js). */
+  getDeviceId() {
+    if (!this._deviceId) {
+      this._deviceId = this.config.deviceId || getDeviceId({ stateDir: path.dirname(this.config.stateFile) });
+    }
+    return this._deviceId;
+  }
+
   /**
    * Which account Desktop and the CLI are signed in with right now, compared with this
    * seat's bound carpool email (only modes, never an email). Used by the install command
@@ -543,92 +558,123 @@ export class UsageReporterService {
     }
     const boundHash = this.getEffectiveBoundEmailHash();
     const pollRes = await this.pollAccountState({ persist: false, reportChanges: false });
-    // Desktop / CLI history that is left out only because that surface is not on the carpool
-    // account right now (signed out, or the wrong account).
-    let skippedSurfaceRecords = 0;
-    const accountFilter = boundHash
-      ? (surface, ts, filePath) => {
-          if (surface === ORCA_SURFACE || surface === OTHER_AGY_SURFACE) {
-            return isSeparateDataDirRecordAllowed(filePath, ts, boundHash);
-          }
-          if (surface === "desktop" || surface === "cli") {
-            const allowed = (surface === "desktop" ? pollRes.desktop_mode : pollRes.cli_mode) === "carpool";
-            if (!allowed) skippedSurfaceRecords += 1;
-            return allowed;
-          }
-          return true;
+
+    // Each part of the computer is backfilled once; a part whose history cannot be told
+    // apart yet (Desktop / CLI not on the carpool account now) waits for a later try.
+    const scopesDone = { ...(st.backfill_scopes_done || {}) };
+    const pending = BACKFILL_SCOPES.filter((sc) => !scopesDone[sc]);
+    const waiting = { desktop: 0, cli: 0 };
+    let otherAccount = 0;
+    const cliLogDir = this.accountTracker.cliFallbackLogDir;
+    const accountFilter = (surface, ts, filePath) => {
+      const scope = surface === "desktop" || surface === "cli" ? surface : "separate";
+      if (!pending.includes(scope)) return false;
+      if (!boundHash) return true;
+      if (scope === "separate") {
+        const ok =
+          surface === ORCA_SURFACE || surface === OTHER_AGY_SURFACE
+            ? isSeparateDataDirRecordAllowed(filePath, ts, boundHash)
+            : true;
+        if (!ok) otherAccount += 1;
+        return ok;
+      }
+      if (scope === "cli") {
+        // The CLI's own logs say which account each run used.
+        const atTime = cliAccountHashAt(cliLogDir, Date.parse(String(ts || "")));
+        if (atTime) {
+          if (atTime !== boundHash) otherAccount += 1;
+          return atTime === boundHash;
         }
-      : null;
+        if (pollRes.cli_mode === "carpool") return true;
+        waiting.cli += 1;
+        return false;
+      }
+      // Desktop keeps no sign-in log: its history counts only while it is on the carpool account.
+      if (pollRes.desktop_mode === "carpool") return true;
+      waiting.desktop += 1;
+      return false;
+    };
 
     const until = st.baseline_at || utcNowIso();
     const fallbackSince = new Date(Date.now() - days * 86_400_000).toISOString().replace(/\.\d{3}Z$/, "Z");
     const since = this._backfillSince && Number.isFinite(Date.parse(this._backfillSince)) ? this._backfillSince : fallbackSince;
     const scan = scanHistory({ logDirs: this.getScanLogDirs(), since, until, accountFilter });
-    if (!dryRun && skippedSurfaceRecords > 0 && pollRes.desktop_mode !== "carpool" && pollRes.cli_mode !== "carpool") {
-      // Neither Desktop nor the CLI is on the carpool account right now, so their history
-      // cannot be told apart. Wait instead of using up this computer's one backfill.
-      return fail("桌面版和命令行现在都没登录车队号，先不补报；换成车队号以后插件会自动补报", {
-        deferred: true,
-        records_waiting: skippedSurfaceRecords,
-      });
-    }
+    const sendScopes = pending.filter((sc) => !(waiting[sc] > 0));
+    const waitingScopes = pending.filter((sc) => waiting[sc] > 0);
     const summary = {
       since,
       until,
       joined_at: this._joinedAt || null,
       files_with_history: scan.files_with_history,
       raw_records_parsed: scan.raw_records_parsed,
-      records_skipped_other_account: scan.records_skipped_other_account,
+      // Made with another account (not counting parts that are waiting or already done).
+      records_skipped_other_account: otherAccount,
+      records_waiting: waiting.desktop + waiting.cli,
       aggregated_buckets: scan.aggregated_buckets,
       total_turns: scan.total_turns,
       estimated_equivalent_points: scan.estimated_equivalent_points,
       models: scan.models,
       account_filter_enabled: Boolean(boundHash),
       account_modes: { desktop: pollRes.desktop_mode, cli: pollRes.cli_mode },
+      scopes: sendScopes,
+      waiting_scopes: waitingScopes,
     };
     if (dryRun) return { ok: true, dry_run: true, backfill: true, reported: false, ...summary };
-    if (scan.aggregated_records.length === 0) {
-      // Nothing from before the install: done, so it is not looked for again on every start.
-      const done = loadStateFile(this.config.stateFile);
-      done.backfill_done_at = utcNowIso();
-      saveStateFile(this.config.stateFile, done);
-      return { ok: true, dry_run: false, backfill: true, reported: false, accepted: 0, ...summary };
+    if (sendScopes.length === 0) {
+      return fail(`${waitingScopes.map((sc) => SCOPE_LABELS[sc]).join("和")}现在没登录车队号，这部分先不补报；换成车队号以后插件会自动补报`, {
+        deferred: true,
+        ...summary,
+      });
     }
 
     const release = await acquireStateLock(this.config.stateFile, { waitMs: this._lockWaitMs() });
     if (!release) return fail("插件正在上报，稍后再试");
-    try {
+    const markDone = (scopes) => {
       const cur = loadStateFile(this.config.stateFile);
+      const doneAt = utcNowIso();
+      cur.backfill_scopes_done = { ...(cur.backfill_scopes_done || {}) };
+      for (const sc of scopes) cur.backfill_scopes_done[sc] = doneAt;
+      if (BACKFILL_SCOPES.every((sc) => cur.backfill_scopes_done[sc])) cur.backfill_done_at = doneAt;
+      delete cur.backfill_batch;
+      delete cur.backfill_batch_id;
+      saveStateFile(this.config.stateFile, cur);
+    };
+    try {
+      if (scan.aggregated_records.length === 0) {
+        // Nothing from before the install in these parts: done, so they are not looked for again.
+        markDone(sendScopes);
+        return { ok: true, dry_run: false, backfill: true, reported: false, accepted: 0, ...summary };
+      }
+      const cur = loadStateFile(this.config.stateFile);
+      const scopeKey = sendScopes.join(",");
       // Kept until the server confirms, so a retry after a lost response is counted once.
-      if (!cur.backfill_batch_id) {
-        cur.backfill_batch_id = `backfill-${crypto.randomUUID()}`;
+      if (!cur.backfill_batch || cur.backfill_batch.scopes !== scopeKey) {
+        const legacyId = scopeKey === BACKFILL_SCOPES.join(",") ? cur.backfill_batch_id : null;
+        cur.backfill_batch = { id: legacyId || `backfill-${crypto.randomUUID()}`, scopes: scopeKey };
+        delete cur.backfill_batch_id;
         saveStateFile(this.config.stateFile, cur);
       }
       const body = {
         device_name: this.config.deviceName,
+        device_id: this.getDeviceId(),
         client_type: this.config.clientType,
         client_version: CLIENT_VERSION,
         backfill: true,
+        backfill_scopes: sendScopes,
         refresh_heartbeat: false,
         records: scan.aggregated_records,
       };
       let res;
       try {
-        res = await this._postReport(body, cur.backfill_batch_id);
+        res = await this._postReport(body, cur.backfill_batch.id);
       } catch (err) {
         if (err?.status === 409) {
-          const done = loadStateFile(this.config.stateFile);
-          done.backfill_done_at = utcNowIso();
-          delete done.backfill_batch_id;
-          saveStateFile(this.config.stateFile, done);
+          markDone(sendScopes);
           return fail(err?.body?.detail || "这台电脑已经补报过一次，不能再补", summary);
         }
         return fail(`补报失败（可以稍后重试）：${err?.message || String(err)}`, summary);
       }
-      const done = loadStateFile(this.config.stateFile);
-      done.backfill_done_at = utcNowIso();
-      delete done.backfill_batch_id;
-      saveStateFile(this.config.stateFile, done);
+      markDone(sendScopes);
       return {
         ok: true,
         dry_run: false,
@@ -701,10 +747,18 @@ export class UsageReporterService {
 
     const accountFilter = boundHash
       ? {
-          isTimestampAllowed: (surface, ts, filePath) =>
-            surface === ORCA_SURFACE || surface === OTHER_AGY_SURFACE
-              ? isSeparateDataDirRecordAllowed(filePath, ts, boundHash)
-              : this.accountTracker.isTimestampAllowed(surface, ts, boundHash),
+          isTimestampAllowed: (surface, ts, filePath) => {
+            if (surface === ORCA_SURFACE || surface === OTHER_AGY_SURFACE) {
+              return isSeparateDataDirRecordAllowed(filePath, ts, boundHash);
+            }
+            if (surface === "cli") {
+              // The CLI logs which account each run used: judge by when, even if the plugin
+              // was not running then.
+              const atTime = cliAccountHashAt(this.accountTracker.cliFallbackLogDir, Date.parse(String(ts || "")));
+              if (atTime) return atTime === boundHash;
+            }
+            return this.accountTracker.isTimestampAllowed(surface, ts, boundHash);
+          },
         }
       : null;
 
@@ -793,6 +847,7 @@ export class UsageReporterService {
           points: scan.estimated_equivalent_points,
           body: {
             device_name: this.config.deviceName,
+            device_id: this.getDeviceId(),
             client_type: this.config.clientType,
             client_version: CLIENT_VERSION,
             desktop_mode: pollRes.desktop_mode,
