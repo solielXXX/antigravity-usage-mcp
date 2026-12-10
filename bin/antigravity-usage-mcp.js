@@ -34,7 +34,7 @@ const [
   { fileURLToPath },
   { CLIENT_VERSION, UsageReporterService, formatMyUsageChineseReport, loadReporterConfig },
   { splitLogDirSpec },
-  { fmtModelName },
+  { fmtModelName, formatAccountCheck },
   { startStdioMcpServer },
   { formatSetupOutput, formatUninstallOutput, readInstalledEnv, setupMcpConfig, uninstallMcpConfig },
 ] = await Promise.all([
@@ -55,7 +55,8 @@ function nextArgValue(argv, index, flagName) {
   return argv[index + 1];
 }
 
-async function setupBackfillLine(opts) {
+async function setupAfterInstallText(opts) {
+  let svc;
   try {
     const config = loadReporterConfig({
       serverUrl: opts.serverUrl,
@@ -63,7 +64,21 @@ async function setupBackfillLine(opts) {
       statusCacheFile: opts.statusCacheFile,
       clientType: "cli-node",
     });
-    const svc = new UsageReporterService(config);
+    svc = new UsageReporterService(config);
+  } catch (err) {
+    return `（没能核对账号和补报：${err?.message || String(err)}，插件在反重力里启动后会自动再试）`;
+  }
+  let accountText;
+  try {
+    accountText = formatAccountCheck(await svc.checkSignedInAccount());
+  } catch (err) {
+    accountText = formatAccountCheck({ ok: false, error: err?.message || String(err) });
+  }
+  return accountText + "\n" + (await setupBackfillLine(svc));
+}
+
+async function setupBackfillLine(svc) {
+  try {
     const res = await svc.backfillNow({ auto: true });
     if (!res.ok) {
       // Upgrades and repeat installs land here; the running plugin retries real failures.
@@ -358,8 +373,8 @@ async function main() {
       if (!result.skipVerify && result.verification && !result.verification.ok) {
         process.exitCode = 1;
       } else if (!opts.json && !opts.legacyMcpOnly) {
-        // New install: bring in what this computer used since joining the car, once.
-        process.stdout.write(await setupBackfillLine(opts) + "\n");
+        // Check the signed-in account, then bring in what this computer used since joining, once.
+        process.stdout.write(await setupAfterInstallText(opts) + "\n");
       }
     } catch (err) {
       process.stderr.write(`安装配置失败：${err?.message || String(err)}\n`);

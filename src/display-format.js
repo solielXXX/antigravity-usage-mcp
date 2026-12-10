@@ -178,3 +178,33 @@ export function splitQuotaWindow(entry, now = new Date()) {
   const others = Math.max(0, used - mine - unreported);
   return { used, mine, others, unreported, remaining: Math.max(0, 100 - used) };
 }
+
+const SURFACE_LABELS = { desktop: "桌面版", cli: "命令行" };
+
+/** Install-time account check result in plain words (modes only, never an email). */
+export function formatAccountCheck(res) {
+  if (!res || !res.ok) {
+    return `（没能核对登录的账号：${res?.error || "未知错误"}。插件启动后会自动检查，不是车队号的用量不会统计。）`;
+  }
+  if (!res.bound) {
+    return [
+      "提醒：车主还没在后台给你的车位填「上车邮箱」，插件分不清车队号和你自己的账号，",
+      "这台电脑上用任何账号的用量都会算到你名下。请让车主在后台补上。",
+    ].join("\n");
+  }
+  const lines = ["=== 账号检查 ==="];
+  const modes = { desktop: res.desktop_mode, cli: res.cli_mode };
+  for (const [surface, label] of Object.entries(SURFACE_LABELS)) {
+    const mode = modes[surface];
+    if (mode === "carpool") {
+      lines.push(`✓ ${label}登录的是车队号，用量会正常统计。`);
+    } else if (mode === "other") {
+      lines.push(`⚠ ${label}现在登录的不是车队号，用这个账号的用量不会统计！`);
+      lines.push(`  请在${label}里换成你上车用的 Google 账号；如果你确定登录的就是上车的账号，请让车主核对后台填的上车邮箱。`);
+    }
+  }
+  if (modes.desktop !== "carpool" && modes.desktop !== "other" && modes.cli !== "carpool" && modes.cli !== "other") {
+    lines.push("还没检测到桌面版或命令行登录的账号（可能还没登录过反重力）。用车队号登录后会自动开始统计。");
+  }
+  return lines.join("\n");
+}

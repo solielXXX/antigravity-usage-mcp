@@ -7,6 +7,7 @@ import path from "node:path";
 
 import { UsageReporterService, loadReporterConfig } from "../src/reporter.js";
 import { loadStateFile } from "../src/scanner.js";
+import { hashEmail } from "../src/account-tracker.js";
 
 const DAY = 86_400_000;
 
@@ -18,7 +19,7 @@ function line(i, msAgo) {
   });
 }
 
-async function startBackend({ reportPlan = [], backfillSince = null, joinedAt = null } = {}) {
+async function startBackend({ reportPlan = [], backfillSince = null, joinedAt = null, boundEmailHash = null } = {}) {
   const reports = [];
   let call = 0;
   const server = http.createServer((req, res) => {
@@ -31,7 +32,7 @@ async function startBackend({ reportPlan = [], backfillSince = null, joinedAt = 
         res.end(JSON.stringify(obj));
       };
       if (url === "/api/client-config") {
-        return send(200, { ok: true, bound_email_hash: null, backfill_since: backfillSince, joined_at: joinedAt });
+        return send(200, { ok: true, bound_email_hash: boundEmailHash, backfill_since: backfillSince, joined_at: joinedAt });
       }
       if (url === "/api/report") {
         const parsed = JSON.parse(body);
@@ -214,5 +215,44 @@ test("auto backfill retries a failure only after 30 minutes and skips upgraded c
     assert.equal(backend2.reports.length, 0);
   } finally {
     await backend2.close();
+  }
+});
+
+
+test("backfill waits while Desktop is on another account, then runs after switching to the carpool one", async () => {
+  const backend = await startBackend({ boundEmailHash: hashEmail("seat@example.com") });
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "agm-bf-acct-"));
+  // A Desktop conversation (the path decides the surface).
+  const logDir = path.join(root, ".gemini", "antigravity", "brain", "conv-1", ".system_generated", "logs");
+  fs.mkdirSync(logDir, { recursive: true });
+  fs.writeFileSync(path.join(logDir, "transcript.jsonl"), [line(1, 2 * DAY), line(2, DAY)].join("\n") + "\n");
+  const storage = path.join(root, "storage.json");
+  const signIn = (email) => fs.writeFileSync(storage, JSON.stringify({ "agy.onboarding.lastLoginUsername": email }));
+  const svc = new UsageReporterService(
+    loadReporterConfig({
+      serverUrl: backend.url,
+      apiToken: "agm_test",
+      logDirs: [path.join(root, ".gemini", "antigravity", "brain")],
+      stateFile: path.join(root, "state.json"),
+      statusCacheFile: path.join(root, "status-cache.json"),
+      syncOfficialQuota: false,
+      appStoragePath: storage,
+      cliLogPath: path.join(root, "missing_cli.log"),
+    })
+  );
+  try {
+    signIn("personal@example.com");
+    const waiting = await svc.backfillNow();
+    assert.equal(waiting.ok, false);
+    assert.equal(waiting.deferred, true);
+    assert.equal(loadStateFile(path.join(root, "state.json")).backfill_done_at, undefined, "the one backfill is not used up");
+    assert.equal(backend.reports.filter((r) => r.backfill).length, 0);
+
+    signIn("seat@example.com");
+    const done = await svc.autoBackfillIfDue({ now: Date.now() + 31 * 60_000 });
+    assert.equal(done.ok, true, done.error);
+    assert.equal(done.total_turns, 2);
+  } finally {
+    await backend.close();
   }
 });
